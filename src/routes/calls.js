@@ -5,7 +5,7 @@ import { authenticate, patientAccess } from '../middleware/auth.js';
 import { getPatientByUserId, getPatientByRm, getPatientById } from '../db/index.js';
 import { normRm } from '../util.js';
 import {
-  createCall, acceptCall, declineCall, endCall, rejoinCall, callView, listCalls, getCallRow, handleLivekitEvent,
+  createCall, acceptCall, declineCall, endCall, rejoinCall, callView, listCalls, listLiveCalls, getCallRow, handleLivekitEvent,
 } from '../services/calls.js';
 import { webhookReceiver } from '../services/livekit.js';
 
@@ -26,6 +26,12 @@ r.post('/', asyncHandler(async (req, res) => {
   if (!patient) throw new HttpError(404, 'Pasien tidak ditemukan');
   if (req.user.role === 'nakes' && !patient.user_id) throw new HttpError(409, 'Pasien belum punya akun aplikasi');
   res.status(201).json(await createCall({ user: req.user, patient, type }));
+}));
+
+/** Panggilan yang sedang berjalan dan bisa diikuti nakes lain. */
+r.get('/live', asyncHandler(async (req, res) => {
+  if (req.user.role !== 'nakes') throw new HttpError(403, 'Hanya untuk tenaga kesehatan');
+  res.json(await listLiveCalls());
 }));
 
 r.get('/patient/:rm', patientAccess, (req, res) => res.json(listCalls({ patientId: req.patient.id })));

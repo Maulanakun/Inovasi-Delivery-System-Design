@@ -9,11 +9,72 @@
   var DEMO_RM = '12-34-56';
   var GET = function (p) { return HQ.api(p); };
   var POST = function (p, b) { return HQ.api(p, { method: 'POST', body: b || {} }); };
-  var QNA = { add: null };
+  var QNA = { add: null, read: null, del: null };
+  /** Perbesar gambar di dalam halaman (bukan tab baru: blob URL di tab baru sering kosong di HP / aplikasi terpasang). */
+  function zoomImg(url, alt) {
+    var o = document.createElement('div');
+    o.setAttribute('role', 'dialog'); o.setAttribute('aria-label', 'Gambar radiologi');
+    o.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.92);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:12px';
+    var im = document.createElement('img');
+    im.src = url; im.alt = alt || 'Gambar radiologi';
+    im.style.cssText = 'max-width:100%;max-height:82vh;object-fit:contain;border-radius:6px;background:#111';
+    var b = document.createElement('button');
+    b.type = 'button'; b.textContent = 'Tutup ✕';
+    b.style.cssText = 'background:#fff;color:#0d3b73;border:0;border-radius:10px;padding:10px 18px;font:600 15px system-ui,sans-serif;cursor:pointer';
+    function close() { o.remove(); document.removeEventListener('keydown', esc2); }
+    function esc2(e) { if (e.key === 'Escape') close(); }
+    b.onclick = close; o.onclick = function (e) { if (e.target === o) close(); };
+    document.addEventListener('keydown', esc2);
+    o.appendChild(im); o.appendChild(b); document.body.appendChild(o); b.focus();
+  }
+/** Ambil gambar radiologi (endpoint terautentikasi) lalu pasang ke <img data-rid>; klik = perbesar di halaman. */
+  function hydrateRad(root) {
+    root.querySelectorAll('img[data-rid]').forEach(function (im) {
+      fetch(HQ.BASE + '/api/radiology/' + im.getAttribute('data-rid') + '/image', { headers: { Authorization: 'Bearer ' + (HQ.session.get() || {}).token } })
+        .then(function (x) { if (!x.ok) throw new Error(); return x.blob(); })
+        .then(function (b) { var u = URL.createObjectURL(b); im.src = u; im.onclick = function () { zoomImg(u, im.alt); }; })
+        .catch(function () { im.alt = 'Gambar tidak dapat dimuat'; });
+    });
+  }
+  var PTU = 0; // jumlah balasan perawat yang belum dibaca
+
+  /* ---------- penanda pesan belum dibaca (badge menu + banner) ---------- */
+  (function () {
+    var st2 = document.createElement('style');
+    st2.textContent = '.tile,#bn button{position:relative}.ubadge{position:absolute;top:0;right:8px;min-width:18px;height:18px;padding:0 5px;border-radius:99px;background:var(--bad,#c53030);color:#fff;font:700 11px/18px system-ui,sans-serif;text-align:center;box-shadow:0 0 0 2px var(--card,#fff)}' +
+      '#hq-unread{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(76px + env(safe-area-inset-bottom,0px));width:calc(100% - 24px);max-width:436px;z-index:50;background:var(--pri,#0d3b73);color:#fff;border:0;border-radius:14px;padding:10px 14px;font:600 14px/1.3 system-ui,sans-serif;text-align:left;box-shadow:0 4px 14px rgba(0,0,0,.3);cursor:pointer}' +
+      '.nl{display:flex;align-items:center;gap:8px;color:var(--bad,#c53030);font-size:12px;font-weight:700;margin:10px 0}.nl:before,.nl:after{content:"";flex:1;height:1px;background:var(--bad,#c53030)}' +
+      '.bub.unr{outline:2px solid var(--warn,#e0a100)}.tk{display:block;text-align:right;font-size:11px;opacity:.85}.tk.rd{font-weight:700}';
+    document.head.appendChild(st2);
+  })();
+  function putBadge(el) {
+    if (!el) return; var b = el.querySelector('.ubadge');
+    if (!PTU) { if (b) b.remove(); return; }
+    if (!b) { b = document.createElement('span'); b.className = 'ubadge'; b.setAttribute('aria-label', PTU + ' pesan belum dibaca'); el.appendChild(b); }
+    if (b.textContent !== String(PTU)) b.textContent = PTU;
+  }
+  function paintUnread() {
+    putBadge(document.querySelector('.tile[data-id=temu]')); putBadge(document.querySelector('#bn [data-n=temu]'));
+    var ban = document.getElementById('hq-unread'), chatOpen = !!document.getElementById('qm');
+    if (!PTU || !st.user || chatOpen) { if (ban) ban.remove(); return; }
+    if (!ban) {
+      ban = document.createElement('button'); ban.id = 'hq-unread'; document.body.appendChild(ban);
+      ban.onclick = function () { open('temu'); HQ.room(document.getElementById('p'), null, 'chat', function () { open('temu'); }); };
+    }
+    var t = '💬 ' + PTU + ' pesan baru dari perawat. Ketuk untuk membaca';
+    if (ban.textContent !== t) ban.textContent = t;
+  }
+  var paintT = null;
+  new MutationObserver(function () { clearTimeout(paintT); paintT = setTimeout(paintUnread, 30); }).observe(document.body, { childList: true, subtree: true });
+  function refreshUnread() {
+    return GET('/qna/' + enc(PT.rm) + '/messages').then(function (l) {
+      PTU = l.filter(function (x) { return x.from === 'nakes' && !x.readAt; }).length; paintUnread();
+    }).catch(function () {});
+  }
   var LOGS = {};
 
   /* ---------- menu berisi contoh (khusus pasien demo) ---------- */
-  var DEMO_ONLY = ['rad', 'pa', 'alat', 'skdp', 'riwayat', 'biaya', 'radiot', 'jdwrad', 'alur'];
+  var DEMO_ONLY = ['pa', 'alat', 'skdp', 'riwayat', 'biaya', 'radiot', 'jdwrad', 'alur'];
   window.HQ_gated = function (id) {
     if (PT.rm === DEMO_RM) return false;
     if (DEMO_ONLY.indexOf(id) >= 0) return true;
@@ -34,6 +95,32 @@
       ['💧', 'Berat badan kering', PT.dry ? cm(PT.dry) + ' kg (acuan pemantauan)' : '—'],
       ['👵', 'Pendamping', PT.companion ? esc(PT.companion) + (PT.companionPhone ? ', ' + esc(PT.companionPhone) : '') : 'Belum tercatat']]);
   };
+
+/* ---------- Hasil radiologi (data asli dari dokter spesialis radiologi) ---------- */
+  var demoRad = S.rad;
+  function resultCard(r, maxH) {
+    var cardio = r.category && r.category !== 'radiologi';
+    var fresh = Date.now() - Date.parse(r.createdAt) < 3 * 864e5;
+    return '<div style="margin-top:12px;border:1px solid var(--bd,#d9e5f2);border-radius:12px;padding:10px"><b>' + esc(r.title) + '</b> · ' + esc(r.modality) +
+      (fresh ? ' <span style="color:var(--pri);font-weight:700">· Baru</span>' : '') + '<br><small>' + HQ.fmtD(r.examinedAt) + ' · ' + esc(r.radiologist) + '</small>' +
+      '<img data-rid="' + r.id + '" alt="' + esc(r.title) + '" style="display:block;max-width:100%;max-height:' + (maxH || 260) + 'px;margin:8px 0;border-radius:8px;cursor:zoom-in;background:#eef3f8">' +
+      '<p><b>' + (cardio ? 'Keterangan' : 'Temuan') + ':</b><br>' + esc(r.findings).replace(/\n/g, '<br>') + '</p><p><b>' + (cardio ? 'Kesimpulan' : 'Kesan') + ':</b><br>' + esc(r.impression).replace(/\n/g, '<br>') + '</p></div>';
+  }
+  function resultPage(cat, title, intro, emptyMsg, demo) {
+    return function (p) {
+      p.innerHTML = '<h2>' + title + '</h2><p class="sub">Memuat…</p>';
+      GET('/patients/' + enc(PT.rm) + '/radiology').then(function (all) {
+        var list = all.filter(function (r) { return (r.category || 'radiologi') === cat; });
+        if (!list.length && PT.rm === DEMO_RM && demo) return demo(p);
+        p.innerHTML = '<h2>' + title + '</h2><p class="sub">' + intro + ' Bila ada yang kurang jelas, tanyakan ke dokter atau perawat Anda; jangan menafsirkannya sendiri.</p>' +
+          (list.length ? list.map(function (r) { return resultCard(r); }).join('') : '<div class="empty">' + emptyMsg + '</div>');
+        hydrateRad(p);
+      }).catch(function (e) { p.innerHTML = '<h2>' + title + '</h2><p class="err">' + esc(e.message) + '</p>'; });
+    };
+  }
+  S.rad = resultPage('radiologi', 'Hasil Radiologi', 'Hasil foto dan pemeriksaan radiologi Anda, dibaca oleh dokter spesialis radiologi.', 'Belum ada hasil radiologi. Anda akan diberi tahu saat hasilnya tersedia.', demoRad);
+  S.ekg = resultPage('ekg', 'Hasil EKG', 'Hasil rekaman jantung (EKG) Anda beserta keterangan dan kesimpulan dokter.', 'Belum ada hasil EKG. Anda akan diberi tahu saat hasilnya tersedia.');
+  S.echo = resultPage('jantung', 'Hasil Echo & Jantung Lain', 'Hasil ekokardiografi (echo) dan pemeriksaan jantung lainnya beserta keterangan dan kesimpulan dokter.', 'Belum ada hasil echo atau pemeriksaan jantung lain. Anda akan diberi tahu saat hasilnya tersedia.');
 
   /* ---------- Hasil laboratorium ---------- */
   S.lab = function (p) {
@@ -76,8 +163,10 @@
         p.innerHTML = '<button class="lk" id="bl" style="color:var(--pri)">‹ Resume</button><h2>' + esc(d.title) + '</h2><p class="sub">' + esc(d.authorName) + ' · ' + HQ.fmtD(d.finalizedAt || d.createdAt) + '</p>' +
           rows(RF.filter(function (f) { return c[f[0]]; }).map(function (f) { return ['📄', f[1], esc(c[f[0]]).replace(/\n/g, '<br>')]; })) +
           (sn.medications && sn.medications.length ? '<b>Obat</b>' + rows(sn.medications.map(function (m) { return ['💊', esc(m.name), esc(m.dose)]; })) : '') +
+          (sn.radiology && sn.radiology.length ? '<b>Hasil radiologi, EKG, dan jantung</b>' + sn.radiology.map(function (r) { return resultCard(r, 220); }).join('') : '') +
           '<button class="btn alt" onclick="window.print()">🖨️ Cetak / simpan PDF</button>';
         document.getElementById('bl').onclick = list;
+        hydrateRad(p);
       }).catch(function (e) { HQ.toast(e.message); });
     }
     list();
@@ -128,12 +217,12 @@
       r.push(['🗒️', 'Keluhan', esc(e.note || '-') + (sy.length ? '. Gejala: ' + esc(sy.join(', ')) + (e.durationDays ? ', ' + e.durationDays + ' hari' : '') : '')]);
       h += rows(r) + '<div class="zone z-' + zc(e.zona) + '">Zona ' + e.zona + '<br><span style="font-weight:400">' + (e.reasons.length ? 'Karena: ' + esc(e.reasons.join('; ')) + '. ' : '') + esc(e.advice || '') + '</span></div>';
       if (e.zona === 'kuning') h += '<p class="sub" style="margin-top:10px">Disarankan pemeriksaan medis. Pilih salah satu:</p><button class="btn" id="a1">🏥 Periksa langsung (Pendaftaran Online)</button><button class="btn alt" id="a2">💬 Konsultasi daring (TEMU)</button>';
-      if (e.zona === 'merah') h += '<div style="border:2px solid var(--bad);border-radius:12px;padding:12px;margin-top:10px"><b>🚑 Segera ke IGD</b><br>IGD buka 24 jam. Hubungi 119 atau minta keluarga mengantar. Jangan menyetir sendiri dan jangan menunggu jadwal kontrol. Bawa daftar obat dan resume pulang.</div><button class="btn" id="a3" style="background:var(--bad)">📞 Simulasi: hubungi 119</button><div id="a4"></div>';
+      if (e.zona === 'merah') h += '<div style="border:2px solid var(--bad);border-radius:12px;padding:12px;margin-top:10px"><b>🚑 Segera ke IGD</b><br>IGD buka 24 jam. Hubungi 119 atau minta keluarga mengantar. Jangan menyetir sendiri dan jangan menunggu jadwal kontrol. Bawa daftar obat dan resume pulang.</div><button class="btn" id="a3" style="background:var(--bad)">📞 Hubungi 119</button><div id="a4"></div>';
       h += '<button class="btn alt" id="ed">Ubah catatan</button><p class="fine">Hasil kategori adalah alat bantu, bukan diagnosis. Bila ragu, periksa ke tenaga kesehatan.</p>';
       el.innerHTML = h; document.getElementById('ed').onclick = form;
       var b = document.getElementById('a1'); if (b) b.onclick = function () { W = { s: 1 }; open('daftar'); };
       b = document.getElementById('a2'); if (b) b.onclick = function () { st.tab = 'B'; open('temu'); };
-      b = document.getElementById('a3'); if (b) b.onclick = function () { document.getElementById('a4').innerHTML = '<p><span class="chip ok">Simulasi</span> Menghubungi 119. Tetap tenang, duduk setengah tegak, dan tunggu bantuan.</p>'; };
+      b = document.getElementById('a3'); if (b) b.onclick = function () { document.getElementById('a4').innerHTML = '<p><span class="chip ok">Info</span> Menghubungi 119. Tetap tenang, duduk setengah tegak, dan tunggu bantuan.</p>'; };
     }
     function form() {
       var e = LOGS[K] || { symptoms: [] }, el = document.getElementById('dp'), vv = function (x) { return has(x) ? x : ''; };
@@ -179,29 +268,51 @@
   HQ.room = function (p, a, m, back, T, mkSum) {
     var nm = a ? a.n.split(' (')[0] : 'Perawat penghubung';
     function fin() {
-      QNA.add = null;
+      QNA.add = null; QNA.read = null; QNA.del = null;
       if (a) { a.done = true; a.sum = mkSum(a); if (a.tp === 'B') T.bl.unshift(a); back('Konsultasi selesai. Ringkasannya tersimpan dan bisa dilihat di Riwayat Layanan. Konsultasi tidak dapat diulang.'); } else back('');
     }
     if (m === 'chat') {
-      var msgs = [];
+      var msgs = [], unr = [], divId = null;
       p.innerHTML = '<h2>Chat dengan tim perawatan</h2><p class="sub">Pesan masuk ke perawat jaga dan dijawab pada jam kerja 07.00–16.00. Bila sesak berat saat istirahat atau nyeri dada, segera ke IGD atau hubungi 119.</p><div id="qm"></div>' +
         '<textarea id="qms" rows="2" maxlength="2000" placeholder="Tulis pesan"></textarea><button class="btn" id="qsd">Kirim</button><button class="btn alt" id="qfn">' + (a ? 'Selesai konsultasi' : 'Kembali') + '</button>';
       var box = document.getElementById('qm');
       var drawM = function () {
         box.innerHTML = msgs.length ? msgs.map(function (x) {
-          var me = x.from === 'pasien';
-          return '<div class="bub ' + (me ? 'me' : 'nu') + '">' + (me ? '' : '<small style="display:block;opacity:.75">' + esc(x.senderName) + '</small>') + esc(x.body) + '<small style="display:block;opacity:.7;font-size:11px">' + HQ.fmtDT(x.createdAt) + '</small></div>';
+          var me = x.from === 'pasien', u = unr.indexOf(x.id) >= 0;
+          return (x.id === divId ? '<div class="nl" role="separator">Pesan belum dibaca</div>' : '') +
+            '<div class="bub ' + (me ? 'me' : 'nu') + (u && !x.deleted ? ' unr' : '') + '">' + (me ? '' : '<small style="display:block;opacity:.75">' + esc(x.senderName) + (u && !x.deleted ? ' · BARU' : '') + '</small>') +
+            (x.deleted ? '<i style="opacity:.7">🚫 Pesan ini telah dihapus</i>' : esc(x.body)) +
+            '<small style="display:block;opacity:.7;font-size:11px">' + HQ.fmtDT(x.createdAt) + '</small>' +
+            (me && !x.deleted ? '<small class="tk' + (x.readAt ? ' rd' : '') + '">' + (x.readAt ? '✓✓ Dibaca perawat' : '✓ Terkirim') + '</small><button type="button" data-del="' + x.id + '" aria-label="Hapus pesan" style="background:none;border:0;color:inherit;opacity:.75;font-size:11px;cursor:pointer;padding:2px 0;text-decoration:underline">🗑 Hapus</button>' : '') + '</div>';
         }).join('') : '<div class="empty">Belum ada pesan.</div>';
         window.scrollTo(0, document.body.scrollHeight);
       };
       QNA.add = function (x) {
         if (!document.getElementById('qm')) { QNA.add = null; return false; }
         if (msgs.some(function (y) { return y.id === x.id; })) return true;
-        msgs.push(x); drawM();
-        if (x.from === 'nakes') POST('/qna/' + enc(PT.rm) + '/read').catch(function () {});
+        if (x.from === 'nakes' && document.hidden) { unr.push(x.id); if (!divId) divId = x.id; }
+        msgs.push(x); drawM(); markRead();
         return true;
       };
-      GET('/qna/' + enc(PT.rm) + '/messages').then(function (l) { msgs = l; drawM(); POST('/qna/' + enc(PT.rm) + '/read').catch(function () {}); }).catch(function (e) { box.innerHTML = '<p class="err">' + esc(e.message) + '</p>'; });
+      QNA.del = function (id) {
+        msgs.forEach(function (y) { if (y.id === id) { y.deleted = true; y.body = ''; } });
+        if (document.getElementById('qm')) drawM();
+      };
+      box.onclick = function (e) {
+        var b = e.target.closest ? e.target.closest('[data-del]') : null; if (!b) return;
+        var id = Number(b.getAttribute('data-del'));
+        if (!confirm('Hapus pesan ini? Pesan akan hilang juga bagi perawat.')) return;
+        HQ.api('/qna/' + enc(PT.rm) + '/messages/' + id, { method: 'DELETE' }).then(function () { QNA.del(id); }).catch(function (er) { HQ.toast(er.message); });
+      };
+      QNA.read = function (d) { // perawat sudah membaca pesan kita -> centang dua
+        if (d.by !== 'nakes') return; var t = new Date().toISOString();
+        msgs.forEach(function (y) { if (y.from === 'pasien' && !y.readAt) y.readAt = t; }); drawM();
+      };
+      var markRead = function () { if (document.hidden || !document.getElementById('qm')) return; POST('/qna/' + enc(PT.rm) + '/read').then(function () { PTU = 0; paintUnread(); }).catch(function () {}); };
+      document.addEventListener('visibilitychange', function vis() { if (!document.getElementById('qm')) return document.removeEventListener('visibilitychange', vis); if (!document.hidden) markRead(); });
+      GET('/qna/' + enc(PT.rm) + '/messages').then(function (l) {
+        msgs = l; var u = l.filter(function (y) { return y.from === 'nakes' && !y.readAt; });
+        unr = u.map(function (y) { return y.id; }); divId = u.length ? u[0].id : null; drawM(); markRead(); }).catch(function (e) { box.innerHTML = '<p class="err">' + esc(e.message) + '</p>'; });
       document.getElementById('qsd').onclick = function () {
         var t = document.getElementById('qms'), v2 = t.value.trim(); if (!v2) return; t.value = '';
         POST('/qna/' + enc(PT.rm) + '/messages', { body: v2 }).then(function (x) { QNA.add && QNA.add(x); }).catch(function (e) { HQ.toast(e.message); t.value = v2; });
@@ -228,14 +339,26 @@
     st.user = PT;
     home();
     loadLogs().catch(function () {});
+    refreshUnread();
+    GET('/notifications').then(function (ns) {
+      var u = ns.filter(function (n) { return !n.read && ['🩻', '📈', '🫀'].indexOf(n.icon) >= 0; });
+      if (!u.length) return;
+      HQ.toast((u.length > 1 ? '🩻 ' + u.length + ' hasil pemeriksaan baru tersedia. Buka menu Hasil.' : u[0].icon + ' ' + u[0].text));
+      return HQ.api('/notifications/read', { method: 'POST' });
+    }).catch(function () {});
     return HQ.connect().then(function (sock) {
       HQ.Calls.init(sock);
       sock.on('qna:message', function (x) {
         if (x.from !== 'nakes') { if (QNA.add) QNA.add(x); return; }
-        if (!(QNA.add && QNA.add(x) !== false)) HQ.toast('💬 Balasan dari ' + x.senderName + ': ' + (x.body.length > 50 ? x.body.slice(0, 47) + '…' : x.body));
+        if (QNA.add && QNA.add(x) !== false) return;
+        PTU++; paintUnread();
+        HQ.toast('💬 Balasan dari ' + x.senderName + ': ' + (x.body.length > 50 ? x.body.slice(0, 47) + '…' : x.body));
       });
+      sock.on('qna:read', function (d) { if (QNA.read) QNA.read(d); });
+      sock.on('qna:deleted', function (d) { if (QNA.del) QNA.del(d.id); else refreshUnread(); });
+      sock.on('connect', refreshUnread);
       sock.on('notification', function (n) { if (/Balasan dari/.test(n.text) === false) HQ.toast((n.icon || '🔔') + ' ' + n.text); });
-    }).catch(function () { HQ.toast('Koneksi realtime gagal. Pesan baru akan tampil setelah halaman dimuat ulang.'); });
+    }).catch(function () { HQ.toast('Koneksi terputus. Buka ulang halaman agar pesan baru tampil.'); });
   }).catch(function (e) {
     document.getElementById('view').innerHTML = '<div class="sheet"><h2>Gagal memuat</h2><p class="err">' + esc(e.message) + '</p><button class="btn" onclick="location.reload()">Coba lagi</button></div>';
   });

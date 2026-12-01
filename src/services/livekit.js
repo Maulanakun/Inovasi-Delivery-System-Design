@@ -43,3 +43,12 @@ export async function closeRoom(roomName) {
   if (!roomService) return;
   try { await roomService.deleteRoom(roomName); } catch { /* room mungkin sudah tertutup */ }
 }
+
+/** Daftar peserta yang sedang berada di ruang panggilan (kosong bila gagal). */
+export async function listRoomParticipants(roomName) {
+  if (!roomService) return [];
+  try {
+    const ps = await roomService.listParticipants(roomName);
+    return ps.map((x) => ({ identity: x.identity, name: x.name }));
+  } catch { return []; }
+}

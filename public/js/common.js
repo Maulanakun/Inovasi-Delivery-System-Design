@@ -2,7 +2,7 @@
  * - sesi (token JWT di localStorage)
  * - pembungkus REST  : HQ.api('/path', {method, body})
  * - Socket.IO        : HQ.connect() -> socket, HQ.emit(event, payload) (ack + timeout)
- * - panggilan video/telepon (LiveKit) : HQ.Calls.init(socket, me) / HQ.Calls.start({...})
+ * - panggilan video/telepon  : HQ.Calls.init(socket, me) / HQ.Calls.start({...})
  */
 (function () {
   'use strict';
@@ -128,7 +128,7 @@
     return new Promise(function (resolve, reject) {
       if (!HQ.socket) return reject(new Error('Belum terhubung ke server'));
       HQ.socket.timeout(10000).emit(event, payload || {}, function (err, res) {
-        if (err) return reject(new Error('Server tidak merespons'));
+        if (err) return reject(new Error('Tidak ada respons. Coba lagi.'));
         if (res && res.ok) resolve(res);
         else reject(new Error((res && res.error) || 'Gagal'));
       });
@@ -136,7 +136,7 @@
   };
 
   /* =====================================================================
-   * Panggilan video / telepon (LiveKit)
+   * Panggilan video / telepon 
    * Alur: pemanggil POST /api/calls -> langsung join room; penerima menerima
    * 'call:incoming' -> POST /api/calls/:id/accept -> join room.
    * ===================================================================== */
@@ -145,6 +145,7 @@
   var sock = null;
   var cur = null;  // { call, room, ui, onEnd, joinedAt, timer }
   var ringUI = null; // { call, el }
+  var live = {};     // panggilan yang bisa diikuti nakes: id -> { call, hostName, participants }
 
   function css() {
     if (document.getElementById('hq-call-css')) return;
@@ -155,8 +156,16 @@
       '#hq-ring{background:rgba(8,16,24,.92);align-items:center;justify-content:center;text-align:center;gap:.4rem;padding:1.5rem}' +
       '#hq-ring .av,#hq-call .av{font-size:64px;line-height:1.2}' +
       '#hq-call .stage{position:relative;flex:1;min-height:0;display:flex;align-items:center;justify-content:center;background:#0e1a22}' +
-      '#hq-call video.remote{width:100%;height:100%;object-fit:contain;background:#000}' +
-      '#hq-call video.local{position:absolute;right:12px;bottom:12px;width:110px;max-width:28%;border-radius:10px;border:2px solid rgba(255,255,255,.5);background:#000;transform:scaleX(-1)}' +
+      '#hq-call .tiles{position:absolute;inset:0;display:grid;gap:6px;padding:6px;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));grid-auto-rows:minmax(0,1fr);overflow:auto}' +
+      '#hq-call .tile{position:relative;min-height:0;background:#16252f;border-radius:10px;overflow:hidden;display:flex;align-items:center;justify-content:center}' +
+      '#hq-call .tile video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;display:none}' +
+      '#hq-call .tile .tav{font-size:48px}' +
+      '#hq-call .tile .nm{position:absolute;left:8px;bottom:8px;max-width:90%;background:rgba(0,0,0,.6);padding:2px 9px;border-radius:6px;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
+      '#hq-live{position:fixed;left:50%;transform:translateX(-50%);top:calc(8px + env(safe-area-inset-top,0px));z-index:99990;display:flex;flex-direction:column;gap:6px;width:min(94vw,460px)}' +
+      '#hq-live .it{display:flex;align-items:center;gap:.7rem;background:#0b1620;color:#fff;border-radius:12px;padding:.6rem .8rem;box-shadow:0 6px 20px rgba(0,0,0,.35);font:14px/1.35 system-ui,-apple-system,\"Segoe UI\",sans-serif}' +
+      '#hq-live .it .tx{flex:1;min-width:0}#hq-live .it small{display:block;opacity:.75}' +
+      '#hq-live .hq-b{padding:.5rem .9rem}' +
+      '#hq-call video.local{z-index:2;position:absolute;right:12px;bottom:12px;width:110px;max-width:28%;border-radius:10px;border:2px solid rgba(255,255,255,.5);background:#000;transform:scaleX(-1)}' +
       '#hq-call .ov{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.3rem;pointer-events:none;text-align:center;padding:1rem}' +
       '#hq-call .bar{display:flex;gap:.6rem;justify-content:center;padding:.9rem .6rem calc(.9rem + env(safe-area-inset-bottom,0px));background:#0b1620}' +
       '.hq-b{border:0;border-radius:99px;padding:.7rem 1.1rem;font:inherit;font-weight:600;cursor:pointer;background:#27404f;color:#fff}' +
@@ -168,7 +177,7 @@
   function liveKit() {
     if (window.LivekitClient) return Promise.resolve(window.LivekitClient);
     return loadScript(LK_SRC).then(function () {
-      if (!window.LivekitClient) throw new Error('livekit-client tidak termuat');
+      if (!window.LivekitClient) throw new Error('Fitur panggilan gagal dimuat. Periksa koneksi internet.');
       return window.LivekitClient;
     });
   }
@@ -178,7 +187,7 @@
   }
   function typeLabel(t) { return t === 'video' ? 'Video call' : 'Telepon'; }
 
-  function stopRing() { if (ringUI) { ringUI.el.remove(); ringUI = null; } }
+  function stopRing() { if (ringUI) { ringUI.el.remove(); ringUI = null; } renderLive(); }
 
   function showRing(payload) {
     css();
@@ -196,6 +205,7 @@
       '<div style="display:flex;gap:1rem;margin-top:1.2rem"><button class="hq-b red" data-a="no">Tolak</button><button class="hq-b grn" data-a="ok">Terima</button></div>';
     document.body.appendChild(el);
     ringUI = { call: call, el: el };
+    renderLive();
     el.querySelector('[data-a="no"]').onclick = function () {
       stopRing();
       HQ.api('/calls/' + call.id + '/decline', { method: 'POST' }).catch(function () {});
@@ -208,7 +218,7 @@
     };
   }
 
-  function buildUI(call, title) {
+  function buildUI(call, title, joiner) {
     css();
     var el = document.createElement('div');
     el.id = 'hq-call';
@@ -216,13 +226,13 @@
     el.setAttribute('aria-label', typeLabel(call.type));
     el.innerHTML =
       '<div class="top"><b>' + HQ.esc(title) + '</b><span class="st">Menghubungkan…</span></div>' +
-      '<div class="stage"><video class="remote" autoplay playsinline style="display:none"></video>' +
-      '<div class="ov"><div class="av">' + (call.type === 'video' ? '🧑‍⚕️' : '📞') + '</div><div class="msg">Menunggu dijawab…</div></div>' +
+      '<div class="stage"><div class="tiles"></div>' +
+      '<div class="ov"><div class="av">' + (call.type === 'video' ? '🧑‍⚕️' : '📞') + '</div><div class="msg">' + (joiner ? 'Bergabung…' : 'Menunggu dijawab…') + '</div></div>' +
       (call.type === 'video' ? '<video class="local" autoplay playsinline muted style="display:none"></video>' : '') +
       '<div class="audio"></div></div>' +
       '<div class="bar"><button class="hq-b" data-a="mic">🎤 Mikrofon aktif</button>' +
       (call.type === 'video' ? '<button class="hq-b" data-a="cam">📷 Kamera aktif</button>' : '') +
-      '<button class="hq-b red" data-a="end">Akhiri</button></div>';
+      '<button class="hq-b red" data-a="end">' + (joiner ? 'Keluar' : 'Akhiri') + '</button></div>';
     document.body.appendChild(el);
     return el;
   }
@@ -233,16 +243,17 @@
     var m = cur.ui.querySelector('.msg'); if (m && msg !== undefined) m.textContent = msg;
   }
 
+  function fmtTime(sec) { return Math.floor(sec / 60) + ':' + ('0' + (sec % 60)).slice(-2); }
+
+  function peopleCount() { return cur && cur.room && cur.room.remoteParticipants ? cur.room.remoteParticipants.size + 1 : 1; }
+
   function startTimer() {
     if (!cur || cur.timer) return;
     cur.joinedAt = Date.now();
-    var ov = cur.ui.querySelector('.ov');
-    if (cur.call.type === 'video') ov.style.display = 'none';
     cur.timer = setInterval(function () {
       if (!cur) return;
-      var sec = Math.floor((Date.now() - cur.joinedAt) / 1000);
-      var t = Math.floor(sec / 60) + ':' + ('0' + (sec % 60)).slice(-2);
-      setStatus('Terhubung · ' + t, 'Terhubung · ' + t);
+      var n = peopleCount();
+      setStatus('Terhubung · ' + (n > 2 ? n + ' peserta · ' : '') + fmtTime(Math.floor((Date.now() - cur.joinedAt) / 1000)));
     }, 1000);
   }
 
@@ -253,18 +264,24 @@
     clearInterval(c.timer);
     try { c.room && c.room.disconnect(); } catch (e) { /* abaikan */ }
     c.ui.remove();
+    // Banner Gabung hanya dihapus oleh server (event call:closed / daftar /calls/live), bukan karena
+    // koneksi sendiri terputus atau keluar dari ruang.
+    renderLive();
     if (c.onEnd) { try { c.onEnd(finalCall || c.call, !!c.joinedAt); } catch (e) { console.error(e); } }
   }
 
   function join(connection, call, opts) {
     opts = opts || {};
     if (cur) return Promise.reject(new Error('Masih ada panggilan yang berjalan'));
+    var joiner = !!opts.joiner; // nakes yang ikut bergabung (bukan pemanggil/penjawab)
     var title = opts.title || (call.type === 'video' ? 'Video call' : 'Telepon');
-    var ui = buildUI(call, title);
-    cur = { call: call, ui: ui, room: null, onEnd: opts.onEnd, joinedAt: 0, timer: null };
+    var ui = buildUI(call, title, joiner);
+    cur = { call: call, ui: ui, room: null, onEnd: opts.onEnd, joinedAt: 0, timer: null, joiner: joiner };
+    renderLive();
 
     var micOn = true, camOn = true;
     ui.querySelector('[data-a="end"]').onclick = function () {
+      if (joiner) { cleanup(Object.assign({}, call, { status: 'active' })); return; } // keluar saja, panggilan tetap berjalan
       var id = call.id;
       HQ.api('/calls/' + id + '/end', { method: 'POST' }).catch(function () {});
       cleanup(Object.assign({}, call, { status: cur && cur.joinedAt ? 'ended' : 'cancelled' }));
@@ -290,44 +307,134 @@
       var room = new LK.Room({ adaptiveStream: true, dynacast: true });
       if (!cur) { return; } // dibatalkan selagi memuat
       cur.room = room;
-      var remoteV = ui.querySelector('video.remote');
+      var tilesEl = ui.querySelector('.tiles');
+      var ov = ui.querySelector('.ov');
       var localV = ui.querySelector('video.local');
       var audioBox = ui.querySelector('.audio');
+      var tiles = {};
 
-      room.on(LK.RoomEvent.TrackSubscribed, function (track) {
-        if (track.kind === 'video') { track.attach(remoteV); remoteV.style.display = 'block'; }
-        else { var a = track.attach(); audioBox.appendChild(a); }
+      function meta(p) { try { return JSON.parse(p.metadata || '{}'); } catch (e) { return {}; } }
+      function labelOf(p) {
+        var m = meta(p), sub = m.role === 'pasien' ? 'Pasien' : (m.profession || '');
+        return (p.name || 'Peserta') + (sub ? ' · ' + sub : '');
+      }
+      function refresh() { ov.style.display = Object.keys(tiles).length ? 'none' : 'flex'; }
+      function ensureTile(key, label, role) {
+        if (tiles[key]) return tiles[key];
+        var t = document.createElement('div');
+        t.className = 'tile';
+        t.innerHTML = '<div class="tav">' + (role === 'pasien' ? '🧑' : '🧑‍⚕️') + '</div><video autoplay playsinline></video><div class="nm"></div>';
+        t.querySelector('.nm').textContent = label;
+        tilesEl.appendChild(t);
+        tiles[key] = t;
+        refresh();
+        return t;
+      }
+      function dropTile(key) { if (tiles[key]) { tiles[key].remove(); delete tiles[key]; refresh(); } }
+      function personTile(p) { return ensureTile(p.identity, labelOf(p), meta(p).role); }
+      function isScreen(pub) { return pub && pub.source === LK.Track.Source.ScreenShare; }
+
+      room.on(LK.RoomEvent.ParticipantConnected, function (p) { personTile(p); startTimer(); });
+      room.on(LK.RoomEvent.ParticipantDisconnected, function (p) {
+        dropTile(p.identity); dropTile(p.identity + ':s');
+        if (cur && room.remoteParticipants && room.remoteParticipants.size === 0)
+          setStatus(joiner ? 'Peserta lain keluar' : 'Lawan bicara keluar', 'Peserta lain meninggalkan panggilan');
+      });
+      room.on(LK.RoomEvent.TrackSubscribed, function (track, pub, p) {
+        if (track.kind === 'video') {
+          var t = isScreen(pub) ? ensureTile(p.identity + ':s', 'Layar — ' + (p.name || 'Peserta'), 'nakes') : personTile(p);
+          var v = t.querySelector('video');
+          track.attach(v); v.style.display = 'block';
+          t.querySelector('.tav').style.display = 'none';
+        } else {
+          personTile(p);
+          audioBox.appendChild(track.attach());
+        }
         startTimer();
       });
-      room.on(LK.RoomEvent.TrackUnsubscribed, function (track) {
+      room.on(LK.RoomEvent.TrackUnsubscribed, function (track, pub, p) {
         track.detach().forEach(function (e) { if (e.tagName === 'AUDIO') e.remove(); });
-        if (track.kind === 'video') remoteV.style.display = 'none';
+        if (track.kind !== 'video') return;
+        if (isScreen(pub)) { dropTile(p.identity + ':s'); return; }
+        var t = tiles[p.identity];
+        if (t) { t.querySelector('video').style.display = 'none'; t.querySelector('.tav').style.display = ''; }
       });
       room.on(LK.RoomEvent.LocalTrackPublished, function (pub) {
         if (localV && pub.source === LK.Track.Source.Camera && pub.track) { pub.track.attach(localV); localV.style.display = 'block'; }
       });
-      room.on(LK.RoomEvent.ParticipantConnected, function () { startTimer(); });
-      room.on(LK.RoomEvent.ParticipantDisconnected, function () {
-        if (cur && room.remoteParticipants && room.remoteParticipants.size === 0) setStatus('Lawan bicara keluar', 'Lawan bicara meninggalkan panggilan');
-      });
       room.on(LK.RoomEvent.AudioPlaybackStatusChanged, function () {
-        if (!room.canPlaybackAudio) { var b = ui.querySelector('.msg'); if (b) b.textContent = 'Ketuk layar untuk mengaktifkan suara'; ui.addEventListener('click', function () { room.startAudio(); }, { once: true }); }
+        if (!room.canPlaybackAudio) { HQ.toast('Ketuk layar untuk mengaktifkan suara'); ui.addEventListener('click', function () { room.startAudio(); }, { once: true }); }
       });
-      room.on(LK.RoomEvent.Disconnected, function () { if (cur && cur.room === room) cleanup(Object.assign({}, call, { status: cur.joinedAt ? 'ended' : call.status })); });
+      room.on(LK.RoomEvent.Disconnected, function () {
+        if (cur && cur.room === room) {
+          if (joiner) HQ.toast('Anda keluar dari panggilan. Tekan Gabung untuk masuk lagi.');
+          cleanup(Object.assign({}, call, { status: joiner ? 'active' : (cur.joinedAt ? 'ended' : call.status) }));
+        }
+      });
 
       return room.connect(connection.url, connection.token).then(function () {
         setStatus(opts.waiting ? 'Memanggil…' : 'Menghubungkan…', opts.waiting ? 'Menunggu dijawab…' : 'Menghubungkan…');
-        if (room.remoteParticipants && room.remoteParticipants.size > 0) startTimer();
+        if (room.remoteParticipants && room.remoteParticipants.size > 0) {
+          room.remoteParticipants.forEach(function (p) { personTile(p); });
+          startTimer();
+        }
         return room.localParticipant.setMicrophoneEnabled(true).catch(function () { HQ.toast('Mikrofon tidak bisa diakses. Periksa izin browser.'); });
       }).then(function () {
         if (call.type === 'video') return room.localParticipant.setCameraEnabled(true).catch(function () { HQ.toast('Kamera tidak bisa diakses. Periksa izin browser.'); });
       });
     }).catch(function (e) {
       HQ.toast(e.message || 'Gagal memulai panggilan');
-      HQ.api('/calls/' + call.id + '/end', { method: 'POST' }).catch(function () {});
-      cleanup(Object.assign({}, call, { status: 'cancelled' }));
+      if (!joiner) HQ.api('/calls/' + call.id + '/end', { method: 'POST' }).catch(function () {});
+      cleanup(Object.assign({}, call, { status: joiner ? 'active' : 'cancelled' }));
     });
   }
+
+  /* ---------- Panggilan yang bisa diikuti nakes lain (seperti ruang rapat) ---------- */
+  function renderLive() {
+    var el = document.getElementById('hq-live');
+    var ids = Object.keys(live).filter(function (id) { return !(cur && String(cur.call.id) === id); });
+    if (!ids.length || ringUI) { if (el) el.remove(); return; }
+    css();
+    if (!el) { el = document.createElement('div'); el.id = 'hq-live'; document.body.appendChild(el); }
+    el.innerHTML = ids.map(function (id) {
+      var x = live[id], c = x.call;
+      var names = (x.participants && x.participants.length) ? ' · ' + x.participants.length + ' peserta' : '';
+      return '<div class="it"><div class="tx"><b>' + (c.type === 'video' ? '📹 ' : '📞 ') + HQ.esc(typeLabel(c.type)) + ' — ' + HQ.esc(c.patientName || '') + '</b>' +
+        '<small>Berlangsung bersama ' + HQ.esc(x.hostName || c.initiatorName || 'tim') + names + '</small></div>' +
+        '<button class="hq-b grn" data-join="' + HQ.esc(id) + '">Gabung</button></div>';
+    }).join('');
+    Array.prototype.forEach.call(el.querySelectorAll('[data-join]'), function (b) {
+      b.onclick = function () { var x = live[b.getAttribute('data-join')]; if (x) Calls.joinLive({ call: x.call }); };
+    });
+  }
+
+  function fetchLive() {
+    var s = HQ.session.get();
+    if (!s || !s.user || s.user.role !== 'nakes') return;
+    HQ.api('/calls/live').then(function (list) {
+      live = {};
+      (list || []).forEach(function (c) { live[c.id] = { call: c, hostName: c.hostName, participants: c.participants }; });
+      renderLive();
+    }).catch(function () { /* abaikan */ });
+  }
+
+  /** Nakes lain bergabung ke panggilan pasien yang sedang berlangsung (tanpa menelepon sesama nakes). */
+  Calls.joinLive = function (o) {
+    if (cur || ringUI) { HQ.toast('Masih ada panggilan yang berjalan'); return Promise.resolve(); }
+    var c = o.call;
+    return HQ.api('/calls/' + c.id + '/token', { method: 'POST' }).then(function (r) {
+      return join(r.connection, r.call, {
+        joiner: true,
+        title: (c.type === 'video' ? 'Video call' : 'Telepon') + ' — ' + (c.patientName || 'Pasien'),
+        onEnd: o.onEnd,
+      });
+    }).catch(function (e) {
+      var over = e.status === 409 || e.status === 404;
+      HQ.toast(over ? 'Panggilan sudah selesai' : (e.message || 'Gagal bergabung. Coba tekan Gabung lagi.'));
+      if (over) delete live[c.id];
+      renderLive();
+    });
+  };
 
   /** Mulai panggilan. onEnd(call, answered:boolean) dipanggil saat selesai / ditolak / tak terjawab. */
   Calls.start = function (o) {
@@ -337,7 +444,7 @@
     return HQ.api('/calls', { method: 'POST', body: body }).then(function (r) {
       return join(r.connection, r.call, { waiting: true, title: o.title, onEnd: o.onEnd });
     }).catch(function (e) {
-      HQ.toast(e.status === 503 ? 'Layanan panggilan (LiveKit) belum dikonfigurasi di server' : (e.message || 'Gagal memulai panggilan'));
+      HQ.toast(e.status === 503 ? 'Layanan panggilan belum aktif. Silakan hubungi admin.' : (e.message || 'Gagal memulai panggilan'));
       if (o.onEnd) o.onEnd({ status: 'cancelled' }, false);
     });
   };
@@ -345,6 +452,14 @@
 
   Calls.init = function (socket) {
     sock = socket;
+    fetchLive();
+    sock.on('connect', fetchLive);
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) fetchLive(); });
+    sock.on('call:live', function (p) { live[p.call.id] = { call: p.call, hostName: p.hostName }; renderLive(); });
+    sock.on('call:closed', function (p) {
+      delete live[p.call.id]; renderLive();
+      if (cur && cur.joiner && cur.call.id === p.call.id) { HQ.toast('Panggilan telah berakhir'); cleanup(p.call); }
+    });
     sock.on('call:incoming', function (p) {
       if (cur || ringUI) return; // sedang sibuk
       showRing(p);

@@ -17,13 +17,15 @@ var me = null, pts = [], cp = null, page = 'dash', tab = {}, notes = [], sock = 
 var LOG = [];                                   // log data masuk (realtime)
 var live = { kind: null, roomId: null, qnaRm: null, msgs: [], dmUser: null }; // chat yang sedang dibuka
 var rv = 0, topNext = true, TABS = {};
+var UN = { qna: 0, qnaBy: {}, team: 0, peer: {}, grp: {} }; // pesan belum dibaca
 
 var NAV = [['dash', '🏠', 'Dashboard'], ['pasien', '👤', 'Data Pasien'], ['cppt', '📝', 'CPPT'], ['resep', '💊', 'Resep dan Obat'],
   ['lab', '🧪', 'Lab dan Penunjang'], ['rujuk', '📋', 'Resume dan Rujukan'], ['kom', '💬', 'Komunikasi Tim'], ['mon', '❤️', 'Monitoring'],
-  ['jadwal', '📅', 'Jadwal Follow-up'], ['tim', '👥', 'Tim Multidisiplin'], ['integ', '🔗', 'Integrasi Data']];
+  ['jadwal', '📅', 'Jadwal Follow-up'], ['tim', '👥', 'Tim Multidisiplin']];
 
 var ROLE_DESC = {
   'Dokter spesialis': 'DPJP: terapi, penyesuaian obat, kontrol poli',
+  'Dokter spesialis radiologi': 'Membaca dan mengunggah hasil radiologi',
   'Dokter umum': 'Pemantauan rutin dan rujuk balik',
   'Perawat': 'Kunjungan, edukasi, pemantauan pasien',
   'Perawat case manager': 'Kontak utama, telepon tindak lanjut, memantau zona gejala',
@@ -36,6 +38,7 @@ var ROLE_DESC = {
 /* ---------- helper ---------- */
 function prof() { return (me && me.profession) || ''; }
 function isDok() { return /^Dokter/i.test(prof()); }
+function isRad() { return isDok() && /radiolog/i.test(prof()); }
 function isApt() { return prof() === 'Apoteker'; }
 function isPer() { return /^Perawat/i.test(prof()); }
 var ZN = { hijau: ['g', 'Hijau'], kuning: ['y', 'Kuning'], merah: ['r', 'Merah'] };
@@ -46,17 +49,73 @@ function isTyping() { var a = document.activeElement; return !!(a && /INPUT|TEXT
 function safeRender() { if (!isTyping()) render(); }
 function patientOf(rm) { return pts.find(function (p) { return p.rm === rm; }); }
 function noPatient() { return '<div class="card">Belum ada pasien terdaftar. Tambahkan pasien lewat menu Data Pasien.</div>'; }
-function setLive(on) { var e = $('#lv'); e.textContent = on ? 'tersinkron' : 'terputus'; e.className = 'live' + (on ? '' : ' off'); }
+function setLive(on) { var e = $('#lv'); e.textContent = on ? 'terhubung' : 'terputus'; e.className = 'live' + (on ? '' : ' off'); }
 
 function tabs(k, list) {
   TABS[k] = list;
   if (list.indexOf(tab[k]) < 0) tab[k] = list[0];
   return '<div class="tabs">' + list.map(function (t, i) {
-    return '<button class="' + (tab[k] === t ? 'on' : '') + '" onclick="setTab(\'' + k + '\',' + i + ')">' + esc(t) + '</button>';
+    var n = k === 'kom' ? tabCount(t) : 0;
+    return '<button class="' + (tab[k] === t ? 'on' : '') + '" onclick="setTab(\'' + k + '\',' + i + ')">' + esc(t) + (n ? '<span class="badge-n" aria-label="' + n + ' belum dibaca">' + n + '</span>' : '') + '</button>';
   }).join('') + '</div>';
 }
 function setTab(k, i) { tab[k] = TABS[k][i]; render(); }
 
+function sumObj(o) { return Object.keys(o).reduce(function (a, k) { return a + o[k]; }, 0); }
+function tabCount(t) { return t === K_QNA ? UN.qna : t === K_CHAT ? sumObj(UN.peer) : t === K_GRP ? sumObj(UN.grp) : 0; }
+/** Ambil jumlah pesan belum dibaca (pasien + tim) lalu gambar badge di menu dan judul tab browser. */
+function refreshUnread() {
+  return Promise.all([GET('/qna/conversations'), GET('/team/rooms')]).then(function (r) {
+    var qBy = {}, qs = 0, tm = 0, peer = {}, grp = {};
+    r[0].forEach(function (c) { qBy[c.rm] = c.unread; qs += c.unread; });
+    r[1].forEach(function (x) {
+      if (!x.unread) return;
+      tm += x.unread;
+      if (x.type === 'direct' && x.peerId) peer[x.peerId] = x.unread;
+      if (x.patientRm) grp[x.patientRm] = (grp[x.patientRm] || 0) + x.unread;
+    });
+    UN = { qna: qs, qnaBy: qBy, team: tm, peer: peer, grp: grp };
+    drawBadges();
+  }).catch(function () {});
+}
+function drawBadges() {
+  var total = UN.qna + UN.team, b = $('nav [data-p=kom]');
+  if (b) {
+    var old = b.querySelector('.badge-n'); if (old) old.remove();
+    if (total) { var s = document.createElement('span'); s.className = 'badge-n'; s.textContent = total; s.setAttribute('aria-label', total + ' pesan belum dibaca'); b.appendChild(s); }
+  }
+  document.title = (total ? '(' + total + ') ' : '') + 'HatiQu — Portal Tenaga Kesehatan';
+  document.querySelectorAll('.ct button[data-u]').forEach(function (b) { // titik merah + angka di daftar chat
+    var k = b.dataset.k, u = b.dataset.u;
+    var n = k === 'dm' ? UN.peer[u] : k === 'qna' ? UN.qnaBy[u] : UN.grp[u];
+    n = (!b.classList.contains('on') && n) || 0;
+    b.querySelectorAll('.dot,.badge-n').forEach(function (x) { x.remove(); });
+    b.classList.toggle('unread', !!n);
+    if (!n) return;
+    var name = b.querySelector('b'), d = document.createElement('span'), c = document.createElement('span');
+    d.className = 'dot'; d.setAttribute('role', 'img'); d.setAttribute('aria-label', 'belum dibaca');
+    c.className = 'badge-n'; c.textContent = n;
+    name.insertBefore(d, name.firstChild); b.insertBefore(c, b.firstChild);
+  });
+  if (page === 'kom' && TABS.kom) document.querySelectorAll('.tabs button').forEach(function (btn, i) { // perbarui badge tab di tempat (tanpa render ulang)
+    var n = tabCount(TABS.kom[i]), o = btn.querySelector('.badge-n'); if (o) o.remove();
+    if (n) { var sp = document.createElement('span'); sp.className = 'badge-n'; sp.textContent = n; btn.appendChild(sp); }
+  });
+}
+function markQnaNow() { if (document.hidden || live.kind !== 'qna') return; POST('/qna/' + encodeURIComponent(live.qnaRm) + '/read').then(refreshUnread).catch(function () {}); }
+function markTeamNow() { if (document.hidden || live.kind !== 'team') return; POST('/team/rooms/' + live.roomId + '/read').then(refreshUnread).catch(function () {}); }
+document.addEventListener('visibilitychange', function () { if (!document.hidden && page === 'kom') { markQnaNow(); markTeamNow(); } });
+/** Buka room tim: hitung pesan yang belum dibaca SEBELUM ditandai dibaca, supaya garis pemisah bisa ditampilkan. */
+function openRoom(roomId, isDm) {
+  return Promise.all([GET('/team/rooms/' + roomId + '/messages'), GET('/team/rooms'), isDm ? GET('/team/rooms/' + roomId) : Promise.resolve(null)]).then(function (r) {
+    var msgs = r[0], info = r[1].find(function (x) { return x.id === roomId; }), n = info ? info.unread : 0;
+    live.kind = 'team'; live.roomId = roomId; live.msgs = msgs; live.unrIds = []; live.divId = null; live.dm = !!isDm; live.peerRead = 0;
+    for (var i = msgs.length - 1, c = 0; i >= 0 && c < n; i--) { if (msgs[i].senderId !== me.id) { live.unrIds.push(msgs[i].id); live.divId = msgs[i].id; c++; } }
+    if (r[2]) { var o = r[2].members.find(function (m) { return m.id !== me.id; }); live.peerRead = o ? o.lastReadId || 0 : 0; }
+    markTeamNow();
+    return msgs;
+  });
+}
 function pbar(labelFn) {
   return '<div class="pb"><b>Pasien:</b><select onchange="cp=this.value;render()" aria-label="Pilih pasien">' +
     pts.map(function (p) {
@@ -86,6 +145,7 @@ function act(fn, ok) {
     $('#boot').style.display = 'none';
     $('#app').style.display = 'grid';
     go('dash');
+    refreshUnread();
     return startSocket();
   }).catch(function (e) { $('#boot').textContent = 'Gagal memuat portal: ' + e.message; });
 })();
@@ -104,18 +164,43 @@ function startSocket() {
     });
     sock.on('qna:new', function (d) {
       logEv('Pesan TEMU B', d.patientName + ' (' + d.rm + '): ' + d.preview);
-      if (page === 'dash' || (page === 'kom' && tab.kom === K_QNA && live.qnaRm !== d.rm)) safeRender();
+      refreshUnread();
+      if (page === 'dash') safeRender();
     });
     sock.on('qna:message', function (m) {
-      if (page === 'kom' && tab.kom === K_QNA && live.qnaRm === m.rm) {
-        addMsg(m);
-        if (m.from === 'pasien') POST('/qna/' + encodeURIComponent(m.rm) + '/read').catch(function () {});
+      if (page === 'kom' && tab.kom === K_QNA && live.kind === 'qna' && live.qnaRm === m.rm) {
+        if (m.from === 'pasien') {
+          if (document.hidden) { live.unrIds.push(m.id); if (!live.divId) live.divId = m.id; }
+          addMsg(m); markQnaNow();
+        } else addMsg(m);
       }
+    });
+    sock.on('qna:deleted', function (d) {
+      if (live.kind === 'qna' && live.qnaRm === d.rm) markDeleted(d.id); else refreshUnread();
+    });
+    sock.on('team:deleted', function (d) {
+      if (live.kind === 'team' && live.roomId === d.roomId) markDeleted(d.id); else refreshUnread();
+    });
+    sock.on('qna:read', function (d) {
+      if (d.by === 'pasien' && live.kind === 'qna' && live.qnaRm === d.rm) {
+        var t = new Date().toISOString();
+        live.msgs.forEach(function (m) { if (m.from === 'nakes' && !m.readAt) m.readAt = t; });
+        drawMsgs();
+      }
+      if (d.by === 'nakes') refreshUnread();
+    });
+    sock.on('team:read', function (d) {
+      if (live.kind === 'team' && live.dm && live.roomId === d.roomId && d.userId !== me.id) { live.peerRead = Math.max(live.peerRead, d.lastReadId); drawMsgs(); }
     });
     sock.on('team:message', function (m) {
       var open = page === 'kom' && (tab.kom === K_CHAT || tab.kom === K_GRP) && live.kind === 'team' && live.roomId === m.roomId;
-      if (open) { addMsg(m); if (m.senderId !== me.id) POST('/team/rooms/' + m.roomId + '/read').catch(function () {}); }
-      else if (m.senderId !== me.id && m.kind === 'text') {
+      if (open) {
+        if (m.senderId !== me.id && document.hidden) { live.unrIds.push(m.id); if (!live.divId) live.divId = m.id; }
+        addMsg(m); if (m.senderId !== me.id) markTeamNow();
+      } else if (m.senderId !== me.id) {
+        refreshUnread();
+      }
+      if (!open && m.senderId !== me.id && m.kind === 'text') {
         toast('💬 ' + m.senderName + ': ' + (m.body.length > 60 ? m.body.slice(0, 57) + '…' : m.body));
         logEv('Chat tim', m.senderName + ': ' + m.body);
       }
@@ -127,9 +212,9 @@ function startSocket() {
     });
     sock.on('monitoring:alert', function (d) { logEv(d.zona === 'merah' ? '🔴 Alert merah' : '🟡 Alert kuning', d.patientName + ' (' + d.rm + ')'); });
     ['call:incoming', 'call:accepted', 'call:declined', 'call:missed', 'call:ended'].forEach(function (ev) {
-      sock.on(ev, function (p) { logEv('Panggilan', ev.replace('call:', '') + ' — ' + ((p.call && (p.call.patientName || '')) || '')); if (page === 'jadwal' || (page === 'kom' && tab.kom === K_LOG)) safeRender(); });
+      sock.on(ev, function (p) { logEv('Panggilan', ({incoming:'masuk',accepted:'dijawab',declined:'ditolak',missed:'tak terjawab',ended:'selesai'})[ev.replace('call:', '')] + ' — ' + ((p.call && (p.call.patientName || '')) || '')); if (page === 'jadwal' || (page === 'kom' && tab.kom === K_LOG)) safeRender(); });
     });
-  }).catch(function () { setLive(false); toast('Koneksi realtime gagal. Data tetap bisa dimuat manual.'); });
+  }).catch(function () { setLive(false); toast('Koneksi terputus. Data tetap bisa dimuat manual.'); });
 }
 
 /* ---------- notifikasi ---------- */
@@ -152,7 +237,8 @@ function drawNt() {
 function go(p) {
   page = p; topNext = true; $('#sb').classList.remove('open');
   document.querySelectorAll('nav button').forEach(function (b) { b.classList.toggle('on', b.dataset.p === p); });
-  if (p !== 'kom') live.kind = null;
+  if (p !== 'kom') { live.kind = null; live.unrIds = []; live.divId = null; }
+  refreshUnread();
   render();
 }
 function render() {
@@ -161,7 +247,7 @@ function render() {
   return Promise.resolve().then(fn).then(function (out) {
     if (v !== rv) return;
     var html = typeof out === 'string' ? out : out.html;
-    pg.innerHTML = html; drawNt();
+    pg.innerHTML = html; drawNt(); drawBadges(); hydrateImgs(pg);
     if (topNext) { pg.scrollTop = 0; topNext = false; }
     if (out && out.after) out.after();
   }).catch(function (e) {
@@ -182,7 +268,7 @@ function dash() {
     var missing = ov.filter(function (x) { return x.missingLog; }).length;
     var sc = function (a, b) { return '<div class="card stat"><b>' + a + '</b><span>' + b + '</span></div>'; };
     var msgs = conv.filter(function (c) { return c.lastMessage; }).slice(0, 5).map(function (c) {
-      return '<div style="padding:.35rem 0;border-bottom:1px solid var(--bd)"><b>' + esc(c.patientName) + '</b>' + (c.unread ? '<span class="badge-n">' + c.unread + '</span>' : '') +
+      return '<div style="padding:.35rem 0;border-bottom:1px solid var(--bd)">' + (c.unread ? '<span class="dot" role="img" aria-label="belum dibaca"></span>' : '') + '<b>' + esc(c.patientName) + '</b>' + (c.unread ? '<span class="badge-n">' + c.unread + '</span>' : '') +
         '<br><small>' + esc(c.lastMessage.length > 70 ? c.lastMessage.slice(0, 67) + '…' : c.lastMessage) + '</small> ' +
         '<button class="btn o s" onclick="cp=\'' + esc(c.rm) + '\';tab.kom=K_QNA;go(\'kom\')">Buka</button></div>';
     }).join('') || '<small>Belum ada pesan dari pasien.</small>';
@@ -318,34 +404,216 @@ function telaah(id) {
 
 /* ================= 5. Lab ================= */
 function parseNum(v) { var n = parseFloat(String(v).replace(/\./g, '').replace(',', '.')); return isNaN(n) ? null : n; }
+/** Grafik batang tren satu pemeriksaan (butuh minimal 2 nilai angka). labs diasumsikan terbaru dulu. */
+function trendCard(labs, re, title) {
+  var pts = labs.filter(function (r) { return re.test(r.name); }).slice().reverse()
+    .map(function (r) { return { v: parseNum(r.value), l: HQ.fmtD(r.testedAt) }; }).filter(function (x) { return x.v != null; }).slice(-6);
+  if (pts.length < 2) return '';
+  var mx = Math.max.apply(null, pts.map(function (x) { return x.v; })) || 1, w = 60;
+  return '<div class="card"><h3>' + esc(title) + '</h3><svg viewBox="0 0 ' + (pts.length * w + 20) + ' 130" style="width:100%;max-width:460px" role="img" aria-label="Grafik ' + esc(title) + '">' +
+    pts.map(function (x, i) {
+      var h = x.v / mx * 85;
+      return '<rect x="' + (15 + i * w) + '" y="' + (105 - h) + '" width="40" height="' + h + '" rx="4" fill="var(--ac)"/>' +
+        '<text x="' + (35 + i * w) + '" y="' + (98 - h) + '" text-anchor="middle" font-size="10" fill="var(--tx)">' + x.v + '</text>' +
+        '<text x="' + (35 + i * w) + '" y="122" text-anchor="middle" font-size="9" fill="var(--mu)">' + esc(x.l) + '</text>';
+    }).join('') + '</svg></div>';
+}
+function labRow(r, abn) {
+  return '<tr data-n="' + esc((r.name || '').toLowerCase()) + '" data-a="' + (abn ? 1 : 0) + '"><td>' + HQ.fmtD(r.testedAt) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.value) + '</td><td>' + esc(r.range || '—') + '</td><td>' +
+    (r.flag ? '<span class="bd ' + (/^normal$/i.test(r.flag) ? 'g' : 'y') + '">' + esc(r.flag) + '</span>' : '—') + '</td></tr>';
+}
+/** Cari nama pemeriksaan / hanya abnormal, tanpa memuat ulang halaman (supaya kolom cari tidak kehilangan fokus). */
+function filterLab() {
+  var qv = (q('lf_q').value || '').trim().toLowerCase(), ab = q('lf_a').checked, shown = 0;
+  document.querySelectorAll('#lab_tbl tr[data-n]').forEach(function (tr) {
+    var ok = (!qv || tr.getAttribute('data-n').indexOf(qv) >= 0) && (!ab || tr.getAttribute('data-a') === '1');
+    tr.hidden = !ok; if (ok) shown++;
+  });
+  q('lf_empty').hidden = shown > 0;
+}
 function lab() {
   if (!cp) return noPatient();
-  return GET('/patients/' + encodeURIComponent(cp) + '/labs').then(function (labs) {
-    var T = ['Semua', 'Laboratorium', 'Radiologi', 'EKG', 'Jantung lain'], t = tabs('lab', T);
+  var base = '/patients/' + encodeURIComponent(cp);
+  return Promise.all([GET(base + '/labs'), GET(base + '/radiology')]).then(function (rr) {
+    var labs = rr[0], allRes = rr[1];
+    var rads = allRes.filter(function (r) { return r.category === 'radiologi'; }), ekgs = allRes.filter(function (r) { return r.category === 'ekg'; }), hearts = allRes.filter(function (r) { return r.category === 'jantung'; });
+    var T = ['Semua', 'Laboratorium', 'Radiologi', 'EKG', 'Jantung lain'], t = tabs('lab', T), cur = tab.lab;
     var cat = function (n) { return /ekg/i.test(n) ? 'EKG' : /toraks|rontgen|radiolog|ct scan|mri|usg/i.test(n) ? 'Radiologi' : /eko|echo|holter|treadmill/i.test(n) ? 'Jantung lain' : 'Laboratorium'; };
-    var shown = labs.filter(function (r) { return tab.lab === 'Semua' || cat(r.name) === tab.lab; });
-    var bnp = labs.filter(function (r) { return /nt-?probnp/i.test(r.name); }).slice().reverse().map(function (r) { return { v: parseNum(r.value), l: HQ.fmtD(r.testedAt) }; }).filter(function (x) { return x.v != null; }).slice(-6);
-    var chart = '';
-    if (bnp.length >= 2) {
-      var mx = Math.max.apply(null, bnp.map(function (x) { return x.v; })), w = 60;
-      chart = '<div class="card"><h3>Tren NT-proBNP (pg/mL)</h3><svg viewBox="0 0 ' + (bnp.length * w + 20) + ' 130" style="width:100%;max-width:460px" role="img" aria-label="Grafik NT-proBNP">' + bnp.map(function (x, i) {
-        var h = x.v / mx * 85;
-        return '<rect x="' + (15 + i * w) + '" y="' + (105 - h) + '" width="40" height="' + h + '" rx="4" fill="var(--ac)"/><text x="' + (35 + i * w) + '" y="' + (98 - h) + '" text-anchor="middle" font-size="10" fill="var(--tx)">' + x.v + '</text><text x="' + (35 + i * w) + '" y="122" text-anchor="middle" font-size="9" fill="var(--mu)">' + esc(x.l) + '</text>';
-      }).join('') + '</svg></div>';
+    var isAbn = function (r) { return !!r.flag && !/^normal$/i.test(r.flag); };
+    var shown = labs.filter(function (r) { return cur === 'Semua' || cat(r.name) === cur; });
+
+    var nAbn = labs.filter(isAbn).length;
+    var stat = function (ic, lb, v, sub2) { return '<div class="card"><small style="color:var(--mu)">' + ic + ' ' + lb + '</small><h3 style="margin:.2rem 0">' + v + '</h3><small style="color:var(--mu)">' + sub2 + '</small></div>'; };
+    var strip = '<div class="grid">' +
+      stat('🧪', 'Pemeriksaan lab/penunjang', labs.length, labs.length ? 'terakhir ' + HQ.fmtD(labs[0].testedAt) : 'belum ada') +
+      stat('⚠️', 'Hasil abnormal', nAbn, nAbn ? 'perlu perhatian dokter' : 'tidak ada') +
+      stat('🩻', 'Hasil radiologi', rads.length, rads.length ? 'terakhir ' + HQ.fmtD(rads[0].examinedAt) : 'belum ada') +
+      stat('📈', 'Hasil EKG', ekgs.length, ekgs.length ? 'terakhir ' + HQ.fmtD(ekgs[0].examinedAt) : 'belum ada') +
+      stat('🫀', 'Echo dan jantung lain', hearts.length, hearts.length ? 'terakhir ' + HQ.fmtD(hearts[0].examinedAt) : 'belum ada') + '</div>';
+
+    var showLab = cur !== 'Radiologi' && cur !== 'EKG' && cur !== 'Jantung lain', showRad = cur === 'Semua' || cur === 'Radiologi';
+    var out = '<h2>Lab dan Pemeriksaan Penunjang</h2>' + pbar() + strip + t;
+
+    if (showLab) {
+      out += '<div class="card" style="display:flex;gap:.8rem;flex-wrap:wrap;align-items:end"><div style="flex:1;min-width:180px"><label for="lf_q">Cari pemeriksaan</label><input id="lf_q" type="search" oninput="filterLab()" placeholder="mis. kalium"></div>' +
+        '<label style="display:flex;gap:.4rem;align-items:center;color:var(--tx)"><input id="lf_a" type="checkbox" style="width:auto" onchange="filterLab()"> Hanya abnormal</label></div>' +
+        '<div class="card tbl"><table id="lab_tbl"><tr><th>Tanggal</th><th>Pemeriksaan</th><th>Hasil</th><th>Nilai rujukan</th><th>Status</th></tr>' +
+        shown.map(function (r) { return labRow(r, isAbn(r)); }).join('') +
+        '<tr id="lf_empty"' + (shown.length ? ' hidden' : '') + '><td colspan="5">' + (shown.length ? 'Tidak ada hasil yang cocok.' : 'Belum ada data pada kategori ini.') + '</td></tr></table></div>';
+      if (cur === 'Semua' || cur === 'Laboratorium') {
+        out += trendCard(labs, /nt-?probnp/i, 'Tren NT-proBNP (pg/mL)') + trendCard(labs, /kreatinin/i, 'Tren kreatinin (mg/dL)') + trendCard(labs, /kalium/i, 'Tren kalium (mmol/L)');
+      }
     }
-    return '<h2>Lab dan Pemeriksaan Penunjang</h2>' + pbar() + t + '<div class="card tbl"><table><tr><th>Tanggal</th><th>Pemeriksaan</th><th>Hasil</th><th>Nilai rujukan</th><th>Status</th></tr>' +
-      (shown.map(function (r) { return '<tr><td>' + HQ.fmtD(r.testedAt) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.value) + '</td><td>' + esc(r.range || '—') + '</td><td>' + (r.flag ? '<span class="bd ' + (/^normal$/i.test(r.flag) ? 'g' : 'y') + '">' + esc(r.flag) + '</span>' : '—') + '</td></tr>'; }).join('') || '<tr><td colspan="5">Belum ada hasil pemeriksaan.</td></tr>') +
-      '</table></div>' + chart +
-      '<form class="card" onsubmit="return addLab(event)"><h3>Tambah hasil pemeriksaan</h3><div class="grid"><div><label for="lt">Tanggal</label><input id="lt" type="date" required value="' + HQ.todayISO() + '"></div>' +
-      '<div><label for="ln">Pemeriksaan</label><input id="ln" required placeholder="mis. Kalium"></div><div><label for="lv2">Hasil</label><input id="lv2" required placeholder="mis. 4,2 mmol/L"></div>' +
-      '<div><label for="lr">Nilai rujukan</label><input id="lr" placeholder="mis. 3,5–5,0"></div><div><label for="lf">Status</label><select id="lf"><option>Normal</option><option>Tinggi</option><option>Rendah</option><option>Abnormal</option></select></div></div>' +
-      '<button class="btn" style="margin-top:.7rem">Simpan hasil</button></form>';
+
+    var sect = function (title, ic, list, cat, idx, note, empty) {
+      var l = cur === 'Semua' ? list.slice(0, 3) : list;
+      return '<h3 style="margin-top:1rem">' + ic + ' ' + title + '</h3>' + (cur !== 'Semua' ? '<p class="tag">' + note + '</p>' : '') +
+        (l.map(function (r) { return '<div class="card">' + radBody(r) + '</div>'; }).join('') || '<div class="card">' + empty + '</div>') +
+        (cur === 'Semua' && list.length > 3 ? '<button class="btn alt" onclick="setTab(\'lab\',' + idx + ')">Lihat semua ' + list.length + ' hasil</button>' : '');
+    };
+    var legacyTbl = function (c) {
+      var lg = labs.filter(function (r) { return cat(r.name) === c; });
+      return lg.length ? '<h3 style="margin-top:1rem">Catatan penunjang lainnya</h3><div class="card tbl"><table><tr><th>Tanggal</th><th>Pemeriksaan</th><th>Hasil</th><th>Nilai rujukan</th><th>Status</th></tr>' + lg.map(function (r) { return labRow(r, isAbn(r)); }).join('') + '</table></div>' : '';
+    };
+    if (cur === 'Semua' || cur === 'Radiologi') {
+      out += sect('Hasil radiologi', '🩻', rads, 'radiologi', 2, 'Pasien dapat melihat hasil ini di menu Hasil Radiologi di aplikasinya. Dokter dapat memilih hasil ini untuk dimasukkan ke resume.', 'Belum ada hasil radiologi untuk pasien ini.');
+      if (cur === 'Radiologi') {
+        var legacy = labs.filter(function (r) { return cat(r.name) === 'Radiologi'; });
+        if (legacy.length) {
+          out += '<h3 style="margin-top:1rem">Catatan penunjang radiologi lainnya</h3><div class="card tbl"><table><tr><th>Tanggal</th><th>Pemeriksaan</th><th>Hasil</th><th>Nilai rujukan</th><th>Status</th></tr>' +
+            legacy.map(function (r) { return labRow(r, isAbn(r)); }).join('') + '</table></div>';
+        }
+        out += radForm('radiologi');
+      }
+    }
+    if (cur === 'Semua' || cur === 'EKG') {
+      out += sect('Hasil EKG', '📈', ekgs, 'ekg', 3, 'Pasien dapat melihat hasil ini di menu Hasil EKG di aplikasinya. Dokter dapat memilih hasil ini untuk dimasukkan ke resume.', 'Belum ada hasil EKG untuk pasien ini.');
+      if (cur === 'EKG') out += legacyTbl('EKG') + radForm('ekg');
+    }
+    if (cur === 'Semua' || cur === 'Jantung lain') {
+      out += sect('Hasil ekokardiografi dan pemeriksaan jantung lain', '🫀', hearts, 'jantung', 4, 'Pasien dapat melihat hasil ini di menu Hasil Echo dan Jantung Lain di aplikasinya. Dokter dapat memilih hasil ini untuk dimasukkan ke resume.', 'Belum ada hasil echo atau pemeriksaan jantung lain untuk pasien ini.');
+      if (cur === 'Jantung lain') out += legacyTbl('Jantung lain') + radForm('jantung');
+    }
+
+    if (showLab) {
+      out += '<form class="card" onsubmit="return addLab(event)"><h3>Tambah hasil pemeriksaan</h3><div class="grid"><div><label for="lt">Tanggal</label><input id="lt" type="date" required value="' + HQ.todayISO() + '"></div>' +
+        '<div><label for="ln">Pemeriksaan</label><input id="ln" required placeholder="mis. Kalium"></div><div><label for="lv2">Hasil</label><input id="lv2" required placeholder="mis. 4,2 mmol/L"></div>' +
+        '<div><label for="lr">Nilai rujukan</label><input id="lr" placeholder="mis. 3,5–5,0"></div><div><label for="lf">Status</label><select id="lf"><option>Normal</option><option>Tinggi</option><option>Rendah</option><option>Abnormal</option></select></div></div>' +
+        '<button class="btn" style="margin-top:.7rem">Simpan hasil</button></form>';
+    }
+    return out;
   });
 }
 function addLab(e) {
   e.preventDefault();
   var b = { testedAt: val('lt'), name: val('ln'), value: val('lv2'), flag: q('lf').value }; if (val('lr')) b.range = val('lr');
   return act(function () { return POST('/patients/' + encodeURIComponent(cp) + '/labs', b).then(render); }, 'Hasil tersimpan').then(function () { return false; });
+}
+
+/* ================= 5b. Radiologi ================= */
+var MODS = { radiologi: ['Rontgen', 'CT Scan', 'MRI', 'USG', 'Angiografi', 'Lainnya'], ekg: ['EKG'], jantung: ['Ekokardiografi (Echo)', 'Holter', 'Treadmill (TMT)', 'Pemeriksaan jantung lain'] };
+var CATN = { radiologi: ['hasil radiologi', 'mis. Foto toraks PA', 'Temuan', 'Kesan / kesimpulan'], ekg: ['hasil EKG', 'mis. EKG 12 sadapan', 'Keterangan', 'Kesimpulan'], jantung: ['hasil pemeriksaan jantung', 'mis. Ekokardiografi transtorakal', 'Keterangan', 'Kesimpulan'] };
+var IMGC = {};
+/** Gambar radiologi dilayani endpoint terautentikasi, jadi diambil dengan fetch + token lalu dijadikan blob URL. */
+function imgUrl(id) {
+  if (IMGC[id]) return Promise.resolve(IMGC[id]);
+  var s = HQ.session.get();
+  return fetch(HQ.BASE + '/api/radiology/' + id + '/image', { headers: { Authorization: 'Bearer ' + (s && s.token) } })
+    .then(function (r) { if (!r.ok) throw new Error('Gambar tidak dapat dimuat'); return r.blob(); })
+    .then(function (b) { return (IMGC[id] = URL.createObjectURL(b)); });
+}
+function hydrateImgs(root) {
+  (root || document).querySelectorAll('img[data-rid]:not([data-ok])').forEach(function (im) {
+    im.setAttribute('data-ok', '1');
+    imgUrl(im.getAttribute('data-rid')).then(function (u) { im.src = u; }).catch(function () { im.alt = 'Gambar tidak dapat dimuat'; });
+  });
+}
+function openImg(id) {
+  imgUrl(id).then(function (u) {
+    var o = document.createElement('div'); o.className = 'lbx'; o.setAttribute('role', 'dialog'); o.setAttribute('aria-label', 'Gambar radiologi');
+    o.innerHTML = '<img src="' + u + '" alt="Gambar radiologi"><button class="btn" type="button">Tutup ✕</button>';
+    o.onclick = function (e) { if (e.target.tagName !== 'IMG') o.remove(); };
+    document.body.appendChild(o); o.querySelector('button').focus();
+  }).catch(function (e) { toast(e.message); });
+}
+document.addEventListener('keydown', function (e) { if (e.key === 'Escape') { var o = document.querySelector('.lbx'); if (o) o.remove(); } });
+
+function radImg(id, title) { return '<img data-rid="' + id + '" class="rthumb" alt="' + esc(title) + '" onclick="openImg(' + id + ')" title="Klik untuk memperbesar">'; }
+function radBody(r) {
+  return '<b>' + esc(r.title) + '</b> <span class="bd">' + esc(r.modality) + '</span> <small style="color:var(--mu)">' + HQ.fmtD(r.examinedAt) + ' · ' + esc(r.radiologist) + '</small>' +
+    radImg(r.id, r.title) + '<p><b>' + (!r.category || r.category === 'radiologi' ? 'Temuan' : 'Keterangan') + ':</b><br>' + esc(r.findings).replace(/\n/g, '<br>') + '</p><p><b>' + (!r.category || r.category === 'radiologi' ? 'Kesan' : 'Kesimpulan') + ':</b><br>' + esc(r.impression).replace(/\n/g, '<br>') + '</p>';
+}
+/** Form unggah (khusus dokter spesialis radiologi); selain itu hanya keterangan. Tampil di tab Radiologi pada Lab dan Penunjang. */
+function radForm(cat) {
+  cat = cat || 'radiologi';
+  if (cat === 'radiologi' && !isRad()) return '<div class="card ro">Hanya dokter spesialis radiologi yang dapat mengunggah hasil radiologi.</div>';
+  if (cat !== 'radiologi' && !isDok()) return '<div class="card ro">Hanya dokter yang dapat mengunggah ' + CATN[cat][0] + '.</div>';
+  var p = patientOf(cp), N = CATN[cat];
+  return '<form class="card" onsubmit="return upRad(event)"><h3>Unggah ' + N[0] + '</h3><div class="grid">' +
+    '<div><label for="rd_dt">Tanggal pemeriksaan</label><input id="rd_dt" type="date" required value="' + HQ.todayISO() + '" max="' + HQ.todayISO() + '"></div>' +
+    '<div><label for="rd_md">Jenis pemeriksaan</label><select id="rd_md">' + MODS[cat].map(function (m) { return '<option>' + m + '</option>'; }).join('') + '</select></div>' +
+    '<div><label for="rd_ti">Nama pemeriksaan</label><input id="rd_ti" required maxlength="150" placeholder="' + N[1] + '"></div></div>' +
+    '<label for="rd_fi">Gambar (JPG, PNG, atau WebP, maks. 8 MB)</label><input id="rd_fi" type="file" accept="image/png,image/jpeg,image/webp" required onchange="prevRad(this)">' +
+    '<img id="rd_pv" class="rthumb" hidden alt="Pratinjau gambar">' +
+    '<label for="rd_fd">' + N[2] + '</label><textarea id="rd_fd" required maxlength="4000"></textarea>' +
+    '<label for="rd_im">' + N[3] + '</label><textarea id="rd_im" required maxlength="2000"></textarea>' +
+    '<label style="display:flex;gap:.5rem;align-items:center;color:var(--tx);margin-top:.6rem"><input id="rd_np" type="checkbox" style="width:auto" checked> Beritahu pasien bahwa hasil sudah tersedia</label>' +
+    '<p class="tag">Untuk pasien: <b>' + esc(p ? p.name + ' (' + p.rm + ')' : cp) + '</b>. Periksa sekali lagi sebelum menyimpan; hasil yang tersimpan tidak bisa diubah.</p>' +
+    '<button class="btn" style="margin-top:.5rem">Simpan ' + N[0] + '</button></form>';
+}
+function prevRad(inp) {
+  var im = q('rd_pv'), f = inp.files && inp.files[0];
+  if (!f) { im.hidden = true; return; }
+  if (f.size > 40 * 1024 * 1024) { toast('File terlalu besar'); inp.value = ''; im.hidden = true; return; }
+  im.src = URL.createObjectURL(f); im.hidden = false;
+}
+function fileB64(blob) {
+  return new Promise(function (res, rej) {
+    var fr = new FileReader();
+    fr.onload = function () { res(String(fr.result).split(',')[1]); };
+    fr.onerror = function () { rej(new Error('Gagal membaca file')); };
+    fr.readAsDataURL(blob);
+  });
+}
+/** File > 3 MB diperkecil di browser (sisi terpanjang maks. 2600 px, JPEG kualitas 90%) agar unggahan cepat dan di bawah batas server. */
+function prepImage(file) {
+  var MAXB = 8 * 1024 * 1024;
+  if (file.size <= 3 * 1024 * 1024) return fileB64(file).then(function (d) { return { name: file.name, data: d }; });
+  return new Promise(function (res, rej) {
+    var u = URL.createObjectURL(file), im = new Image();
+    im.onload = function () {
+      var k = Math.min(1, 2600 / Math.max(im.width, im.height)), c = document.createElement('canvas');
+      c.width = Math.round(im.width * k); c.height = Math.round(im.height * k);
+      c.getContext('2d').drawImage(im, 0, 0, c.width, c.height); URL.revokeObjectURL(u);
+      c.toBlob(function (b) {
+        if (!b) return rej(new Error('Gagal memproses gambar'));
+        if (b.size > MAXB) return rej(new Error('Gambar terlalu besar (maks. 8 MB)'));
+        fileB64(b).then(function (d) { res({ name: file.name.replace(/\.\w+$/, '') + '.jpg', data: d }); }, rej);
+      }, 'image/jpeg', 0.9);
+    };
+    im.onerror = function () { URL.revokeObjectURL(u); rej(new Error('File bukan gambar yang valid')); };
+    im.src = u;
+  });
+}
+function upRad(e) {
+  e.preventDefault();
+  var f = q('rd_fi').files[0]; if (!f) { toast('Pilih gambar terlebih dahulu'); return false; }
+  var p = patientOf(cp);
+  if (!confirm('Unggah hasil pemeriksaan untuk ' + (p ? p.name + ' (' + p.rm + ')' : cp) + '?')) return false;
+  return act(function () {
+    return prepImage(f).then(function (img) {
+      return POST('/patients/' + encodeURIComponent(cp) + '/radiology', { modality: q('rd_md').value, title: val('rd_ti'), examinedAt: val('rd_dt'), findings: val('rd_fd'), impression: val('rd_im'), notifyPatient: q('rd_np').checked, image: img });
+    }).then(render);
+  }, 'Hasil tersimpan' + (q('rd_np') && q('rd_np').checked ? ' dan pasien diberi tahu' : '')).then(function () { return false; });
+}
+/** Pilihan hasil radiologi yang ikut ke resume (dicentang dokter). */
+function radPick(list, sel, pre) {
+  if (!list.length) return '<p class="tag">Belum ada hasil radiologi, EKG, atau pemeriksaan jantung untuk pasien ini.</p>';
+  return '<fieldset style="border:1px solid var(--bd);border-radius:8px;margin-top:.7rem"><legend style="font-size:.85rem;color:var(--mu)">Hasil radiologi, EKG, dan jantung lain yang dimasukkan ke resume</legend>' +
+    list.map(function (r) {
+      return '<label style="display:flex;gap:.5rem;align-items:center;color:var(--tx);margin:.3rem 0"><input type="checkbox" style="width:auto" class="rp_' + pre + '" value="' + r.id + '"' + (sel.indexOf(r.id) >= 0 ? ' checked' : '') + '> ' +
+        HQ.fmtD(r.examinedAt) + ' · ' + esc(r.modality) + ' — ' + esc(r.title) + '</label>';
+    }).join('') + '</fieldset>';
 }
 
 /* ================= 6. Resume medis dan rujukan ================= */
@@ -356,27 +624,35 @@ function sumBadge(s) { var x = STX[s.status] || ['', s.status]; return '<span cl
 function sumFields(c, pre) {
   return SUMF.map(function (f) { return '<label for="' + pre + f[0] + '">' + f[1] + '</label><textarea id="' + pre + f[0] + '">' + esc((c && c[f[0]]) || '') + '</textarea>'; }).join('');
 }
-function readSumFields(pre) { var c = {}; SUMF.forEach(function (f) { var v = val(pre + f[0]); if (v) c[f[0]] = v; }); return c; }
+function readSumFields(pre) {
+  var c = {}; SUMF.forEach(function (f) { var v = val(pre + f[0]); if (v) c[f[0]] = v; });
+  c.radiologiIds = Array.prototype.map.call(document.querySelectorAll('.rp_' + pre + ':checked'), function (x) { return Number(x.value); });
+  return c;
+}
 
 function rujuk() {
   if (!cp) return noPatient();
   var base = '/patients/' + encodeURIComponent(cp);
-  return GET(base + '/summaries').then(function (list) {
+  return Promise.all([GET(base + '/summaries'), GET(base + '/radiology')]).then(function (rr) {
+    var list = rr[0], rl = rr[1];
     var want = tab.sumId && list.some(function (s) { return s.id === tab.sumId; }) ? GET('/summaries/' + tab.sumId) : Promise.resolve(null);
     return want.then(function (d) {
       var rows = list.map(function (s) {
         return '<tr' + (d && d.id === s.id ? ' class="sel"' : '') + '><td>' + esc(s.title) + '</td><td>' + esc(s.type) + '</td><td>' + sumBadge(s) + '</td><td>' + esc(s.authorName) + '</td><td>' + HQ.fmtD(s.createdAt) + '</td><td><button class="btn s" onclick="openSum(' + s.id + ')">Lihat</button></td></tr>';
       }).join('') || '<tr><td colspan="6">Belum ada resume untuk pasien ini.</td></tr>';
       var create = isDok() ? '<details class="card"><summary>➕ Buat resume baru</summary><form onsubmit="return newSum(event)"><div class="grid"><div><label for="rs_ty">Jenis</label><select id="rs_ty"><option value="pulang">Resume pulang</option><option value="rujukan">Rujukan</option><option value="kontrol">Kontrol</option></select></div><div><label for="rs_ti">Judul (opsional)</label><input id="rs_ti" maxlength="200"></div></div>' +
-        sumFields(null, 'rs_') + '<p class="tag">Ringkasan otomatis (CPPT terbaru, obat, lab terbaru, monitoring 7 hari) ditambahkan oleh server.</p><button class="btn" style="margin-top:.6rem">Simpan sebagai draft</button></form></details>'
+        sumFields(null, 'rs_') + radPick(rl, [], 'rs_') + '<p class="tag">Ringkasan otomatis (CPPT terbaru, obat, lab terbaru, monitoring 7 hari) ditambahkan otomatis.</p><button class="btn" style="margin-top:.6rem">Simpan sebagai draft</button></form></details>'
         : '<div class="card ro">Resume dibuat oleh dokter. Anda dapat melihat dan mengirim resume yang sudah final.</div>';
-      return '<h2>Resume Medis dan Rujukan</h2>' + pbar() + '<div class="card tbl"><table><tr><th>Judul</th><th>Jenis</th><th>Status</th><th>Penulis</th><th>Dibuat</th><th></th></tr>' + rows + '</table></div>' + create + (d ? sumDetail(d) : '');
+      return '<h2>Resume Medis dan Rujukan</h2>' + pbar() + '<div class="card tbl"><table><tr><th>Judul</th><th>Jenis</th><th>Status</th><th>Penulis</th><th>Dibuat</th><th></th></tr>' + rows + '</table></div>' + create + (d ? sumDetail(d, rl) : '');
     });
   });
 }
-function sumDetail(d) {
+function sumDetail(d, rl) {
   var c = d.content || {}, s = d.snapshot || {};
   var fields = SUMF.filter(function (f) { return c[f[0]]; }).map(function (f) { return '<p><b>' + f[1] + ':</b><br>' + esc(c[f[0]]).replace(/\n/g, '<br>') + '</p>'; }).join('') || '<p><small>Isi resume belum diisi.</small></p>';
+  var rad = (s.radiology || []).length
+    ? '<h3 style="margin-top:.9rem">Hasil radiologi, EKG, dan jantung</h3>' + s.radiology.map(function (r) { return '<div class="rcard">' + radBody(r) + '</div>'; }).join('')
+    : '';
   var snap = '';
   if (s.patient) {
     snap = '<details><summary>Ringkasan otomatis dari data pasien (' + HQ.fmtDT(s.generatedAt) + ')</summary>' +
@@ -388,7 +664,7 @@ function sumDetail(d) {
   }
   var act1 = '';
   if (d.status === 'draft' && isDok()) {
-    act1 = '<details><summary>✏️ Ubah isi draft</summary><form onsubmit="return editSum(event,' + d.id + ')"><label for="ed_ti">Judul</label><input id="ed_ti" value="' + esc(d.title) + '">' + sumFields(c, 'ed_') +
+    act1 = '<details><summary>✏️ Ubah isi draft</summary><form onsubmit="return editSum(event,' + d.id + ')"><label for="ed_ti">Judul</label><input id="ed_ti" value="' + esc(d.title) + '">' + sumFields(c, 'ed_') + radPick(rl || [], c.radiologiIds || [], 'ed_') +
       '<label class="row" style="align-items:center;margin-top:.6rem"><input type="checkbox" id="ed_rf" style="width:auto"> Perbarui ringkasan otomatis dari data terbaru</label><button class="btn" style="margin-top:.6rem">Simpan perubahan</button></form></details>' +
       '<button class="btn" style="margin-top:.6rem" onclick="finSum(' + d.id + ')">Finalisasi resume</button> <small>Setelah final, isi dibekukan dan tidak bisa diubah.</small>';
   } else if (d.status === 'draft') {
@@ -397,7 +673,7 @@ function sumDetail(d) {
     act1 = (d.status === 'sent' ? '<p><span class="bd g">Terkirim</span> ke <b>' + esc(d.sentTo) + '</b> pada ' + HQ.fmtDT(d.sentAt) + '. Kirim lagi ke fasilitas lain:</p>' : '<p>Kirim resume ke fasilitas penerima (tercatat sebagai handover di grup tim pasien):</p>') +
       '<form onsubmit="return sendSum(event,' + d.id + ')" class="row" style="flex-wrap:wrap"><input id="sd_fa" required placeholder="Fasilitas tujuan, mis. Puskesmas Wilayah" style="flex:2;min-width:200px"><input id="sd_nt" placeholder="Catatan (opsional)" style="flex:2;min-width:160px"><button class="btn">Kirim</button></form>';
   }
-  return '<div class="card"><h3>' + esc(d.title) + ' ' + sumBadge(d) + '</h3><small style="color:var(--mu)">' + esc(d.authorName) + ' · ' + HQ.fmtDT(d.createdAt) + (d.finalizedAt ? ' · final ' + HQ.fmtDT(d.finalizedAt) : '') + '</small>' + fields + snap + '<div style="margin-top:.8rem">' + act1 + '</div></div>';
+  return '<div class="card"><h3>' + esc(d.title) + ' ' + sumBadge(d) + '</h3><small style="color:var(--mu)">' + esc(d.authorName) + ' · ' + HQ.fmtDT(d.createdAt) + (d.finalizedAt ? ' · final ' + HQ.fmtDT(d.finalizedAt) : '') + '</small>' + fields + rad + snap + '<div style="margin-top:.8rem">' + act1 + '</div></div>';
 }
 function openSum(id) { tab.sumId = id; render(); }
 function newSum(e) {
@@ -429,7 +705,23 @@ function msgHtml(m) {
   var kind = '';
   if (!qna && m.kind === 'konsultasi') kind = '<span class="k">KONSULTASI' + (m.meta && m.meta.urgency === 'segera' ? ' · SEGERA' : '') + (m.meta && m.meta.to ? ' → ' + esc(m.meta.to) : '') + '</span>';
   if (!qna && m.kind === 'handover') kind = '<span class="k">HANDOVER</span>';
-  return '<div class="m ' + (mine ? 'me' : '') + (m.urgent || (m.meta && m.meta.urgency === 'segera') ? ' urg' : '') + '" style="white-space:pre-wrap"><small>' + esc(who) + ' · ' + HQ.fmtDT(m.createdAt) + (m.urgent ? ' · MENDESAK' : '') + '</small>' + kind + esc(m.body) + '</div>';
+  var unr = (live.unrIds || []).indexOf(m.id) >= 0;
+  var tick = '';
+  if (qna && m.from === 'nakes') tick = '<span class="tick' + (m.readAt ? ' rd' : '') + '">' + (m.readAt ? '✓✓ Dibaca pasien' : '✓ Terkirim') + '</span>';
+  else if (!qna && live.dm && m.senderId === me.id) tick = '<span class="tick' + (live.peerRead >= m.id ? ' rd' : '') + '">' + (live.peerRead >= m.id ? '✓✓ Dibaca' : '✓ Terkirim') + '</span>';
+  return (m.id === live.divId ? '<div class="newline" role="separator">Pesan belum dibaca</div>' : '') +
+    '<div class="m ' + (mine ? 'me' : '') + (unr && !m.deleted ? ' unr' : '') + (!m.deleted && (m.urgent || (m.meta && m.meta.urgency === 'segera')) ? ' urg' : '') + (m.deleted ? ' gone' : '') + '" style="white-space:pre-wrap"><small>' + esc(who) + ' · ' + HQ.fmtDT(m.createdAt) + (m.urgent && !m.deleted ? ' · MENDESAK' : '') + (unr && !m.deleted ? ' · BARU' : '') + '</small>' +
+    (m.deleted ? '<i>🚫 Pesan ini telah dihapus</i>' : kind + esc(m.body) + (mine && (qna || m.kind === 'text') ? '<button class="mdel" onclick="delMsg(' + m.id + ')" title="Hapus pesan" aria-label="Hapus pesan">🗑 Hapus</button>' : '') + tick) + '</div>';
+}
+/** Hapus pesan milik sendiri (hilang untuk semua orang di percakapan; konsultasi & handover tidak bisa dihapus). */
+function delMsg(id) {
+  if (!confirm('Hapus pesan ini? Pesan akan hilang untuk semua orang di percakapan ini.')) return;
+  var path = live.kind === 'qna' ? '/qna/' + encodeURIComponent(live.qnaRm) + '/messages/' + id : '/team/rooms/' + live.roomId + '/messages/' + id;
+  HQ.api(path, { method: 'DELETE' }).then(function () { markDeleted(id); }).catch(function (e) { toast(e.message); });
+}
+function markDeleted(id) {
+  live.msgs.forEach(function (m) { if (m.id === id) { m.deleted = true; m.body = ''; m.meta = null; m.urgent = false; } });
+  drawMsgs(); refreshUnread();
 }
 function drawMsgs(force) {
   var m = q('ms'); if (!m) return;
@@ -438,8 +730,19 @@ function drawMsgs(force) {
   if (near || force) m.scrollTop = m.scrollHeight;
 }
 function addMsg(m) { if (live.msgs.some(function (x) { return x.id === m.id; })) return; live.msgs.push(m); drawMsgs(); }
-function chatBox(title, sub) {
-  return '<div class="card"><h3>' + title + '</h3>' + (sub || '') + '<div class="msgs" id="ms"></div><div class="row"><input id="ci" placeholder="Tulis pesan" maxlength="2000" onkeydown="if(event.key===\'Enter\')sendChat()"><button class="btn" onclick="sendChat()">Kirim</button></div></div>';
+function chatInner(title, sub) {
+  return '<h3>' + title + '</h3>' + (sub || '') + '<div class="msgs" id="ms"></div><div class="row"><input id="ci" placeholder="Tulis pesan" maxlength="2000" onkeydown="if(event.key===\'Enter\')sendChat()"><button class="btn" onclick="sendChat()">Kirim</button></div>';
+}
+function chatBox(title, sub) { return '<div class="card">' + chatInner(title, sub) + '</div>'; }
+/** Daftar chat pasien (kind: 'qna' = pesan pasien, 'grp' = grup tim). Yang belum dibaca di urutan atas dan diberi titik merah. */
+function ptList(kind, prev) {
+  var cnt = function (p) { return (kind === 'qna' ? UN.qnaBy[p.rm] : UN.grp[p.rm]) || 0; };
+  var sorted = pts.slice().sort(function (a, b) { return (cnt(b) > 0) - (cnt(a) > 0) || a.name.localeCompare(b.name); });
+  return '<div class="ct"><input placeholder="Cari nama atau No. RM" aria-label="Cari pasien" oninput="var v=this.value.toLowerCase();document.querySelectorAll(\'.ct button\').forEach(function(b){b.style.display=b.dataset.s.indexOf(v)>=0?\'\':\'none\'})">' +
+    sorted.map(function (p) {
+      var pv = prev && prev[p.rm] ? '<br><small style="color:var(--mu)">' + esc(prev[p.rm].length > 34 ? prev[p.rm].slice(0, 31) + '…' : prev[p.rm]) + '</small>' : '';
+      return '<button data-u="' + esc(p.rm) + '" data-k="' + kind + '" data-s="' + esc((p.name + ' ' + p.rm).toLowerCase()) + '" class="' + (p.rm === cp ? 'on' : '') + '" onclick="cp=\'' + esc(p.rm) + '\';render()"><b>' + esc(p.name) + '</b><br><small>' + esc(p.rm) + ' · zona ' + esc(p.zona || '—') + '</small>' + pv + '</button>';
+    }).join('') + '</div>';
 }
 function sendChat() {
   var i = q('ci'), t = i.value.trim(); if (!t) return;
@@ -456,16 +759,15 @@ function kom() {
   var t = tab.kom;
   if (t !== K_CHAT && t !== K_GRP && t !== K_QNA) live.kind = null;
 
-  if (t === K_CHAT) return chatTab(h);
+  if (t === K_CHAT) return refreshUnread().then(function () { return chatTab(h); });
   if (t === K_QNA) return qnaTab(h);
   if (t === K_GRP) {
     return GET('/team/rooms/patient/' + encodeURIComponent(cp)).then(function (room) {
-      return GET('/team/rooms/' + room.id + '/messages').then(function (msgs) {
-        live.kind = 'team'; live.roomId = room.id; live.msgs = msgs; POST('/team/rooms/' + room.id + '/read').catch(function () {});
+      return openRoom(room.id, false).then(function () {
         var p = patientOf(cp);
-        return { html: h + pbar() + chatBox('Diskusi tim perawatan — ' + esc(p ? p.name : cp) + ' (' + esc(cp) + ')',
+        return { html: h + '<div class="card chat">' + ptList('grp') + '<div>' + chatInner('Diskusi tim perawatan — ' + esc(p ? p.name : cp) + ' (' + esc(cp) + ')',
           '<p style="color:var(--mu);font-size:.85rem">Anggota: ' + room.members.map(function (x) { return esc(x.name.split(',')[0]); }).join(', ') + '</p>') +
-          '<p style="color:var(--mu);font-size:.8rem">Informasi klinis penting harus dicatat juga di CPPT.</p>', after: chatAfter };
+          '<p style="color:var(--mu);font-size:.8rem">Informasi klinis penting harus dicatat juga di CPPT.</p></div></div>', after: chatAfter };
       });
     });
   }
@@ -488,13 +790,12 @@ function chatTab(h) {
     staff = staff.filter(function (s) { return s.id !== me.id; });
     var list = '<div class="ct"><input placeholder="Cari nama, profesi, unit" aria-label="Cari nakes" oninput="var v=this.value.toLowerCase();document.querySelectorAll(\'.ct button\').forEach(function(b){b.style.display=b.dataset.s.indexOf(v)>=0?\'\':\'none\'})">' +
       staff.map(function (s) {
-        return '<button data-s="' + esc((s.name + ' ' + (s.profession || '') + ' ' + (s.facility || '')).toLowerCase()) + '" class="' + (s.id === live.dmUser ? 'on' : '') + '" onclick="live.dmUser=' + s.id + ';render()"><b>' + esc(s.name) + '</b><br><small>' + esc(s.profession || '') + '</small></button>';
+        return '<button data-u="' + s.id + '" data-k="dm" data-s="' + esc((s.name + ' ' + (s.profession || '') + ' ' + (s.facility || '')).toLowerCase()) + '" class="' + (s.id === live.dmUser ? 'on' : '') + '" onclick="live.dmUser=' + s.id + ';render()"><b>' + esc(s.name) + '</b><br><small>' + esc(s.profession || '') + '</small></button>';
       }).join('') + '</div>';
     var chosen = staff.find(function (s) { return s.id === live.dmUser; });
     if (!chosen) return h + '<div class="card chat">' + list + '<div><p>Pilih tenaga kesehatan di daftar untuk memulai chat.</p></div></div>';
     return POST('/team/rooms/direct', { userId: chosen.id }).then(function (room) {
-      return GET('/team/rooms/' + room.id + '/messages').then(function (msgs) {
-        live.kind = 'team'; live.roomId = room.id; live.msgs = msgs; POST('/team/rooms/' + room.id + '/read').catch(function () {});
+      return openRoom(room.id, true).then(function () {
         return { html: h + '<div class="card chat">' + list + '<div><b>' + esc(chosen.name) + '</b> <small style="color:var(--mu)">' + esc(chosen.profession || '') + '</small><div class="msgs" id="ms"></div><div class="row"><input id="ci" placeholder="Tulis pesan" maxlength="2000" onkeydown="if(event.key===\'Enter\')sendChat()"><button class="btn" onclick="sendChat()">Kirim</button></div></div></div>', after: chatAfter };
       });
     });
@@ -503,16 +804,18 @@ function chatTab(h) {
 
 function qnaTab(h) {
   return GET('/qna/conversations').then(function (conv) {
-    var unread = {}; conv.forEach(function (c) { unread[c.rm] = c.unread; });
+    var prev = {}; conv.forEach(function (c) { if (c.lastMessage) prev[c.rm] = c.lastMessage; });
     if (live.kind === 'qna' && live.qnaRm && live.qnaRm !== cp && sock) sock.emit('qna:leave', { rm: live.qnaRm });
     return HQ.emit('qna:join', { rm: cp }).then(function (r) { return r.messages; }).catch(function () { return GET('/qna/' + encodeURIComponent(cp) + '/messages'); }).then(function (msgs) {
-      live.kind = 'qna'; live.qnaRm = cp; live.msgs = msgs;
-      POST('/qna/' + encodeURIComponent(cp) + '/read').catch(function () {});
+      live.kind = 'qna'; live.qnaRm = cp; live.msgs = msgs; live.dm = false;
+      var un = msgs.filter(function (x) { return x.from === 'pasien' && !x.readAt; });
+      live.unrIds = un.map(function (x) { return x.id; }); live.divId = un.length ? un[0].id : null;
+      markQnaNow();
       var p = patientOf(cp) || { name: cp, hasAccount: false };
       var calls = p.hasAccount ? '<div class="row" style="margin:.2rem 0 .6rem"><button class="btn s" onclick="callPt(\'video\')">📹 Video call</button><button class="btn o s" onclick="callPt(\'audio\')">📞 Telepon</button></div>' : '';
-      return { html: h + pbar(function (x) { return x.name + ' — ' + x.rm + (unread[x.rm] ? ' (' + unread[x.rm] + ' baru)' : ''); }) +
-        chatBox('TEMU B — ' + esc(p.name) + ' (' + esc(cp) + ') <span class="live ' + (sock && sock.connected ? '' : 'off') + '">' + (sock && sock.connected ? 'tersinkron' : 'terputus') + '</span>', calls) +
-        '<p style="color:var(--mu);font-size:.8rem">Pesan pasien berisi kata kunci darurat (nyeri dada, pingsan, sesak saat istirahat) ditandai MENDESAK.</p>', after: chatAfter };
+      return { html: h + '<div class="card chat">' + ptList('qna', prev) + '<div>' +
+        chatInner('TEMU B — ' + esc(p.name) + ' (' + esc(cp) + ') <span class="live ' + (sock && sock.connected ? '' : 'off') + '">' + (sock && sock.connected ? 'terhubung' : 'terputus') + '</span>', calls) +
+        '<p style="color:var(--mu);font-size:.8rem">Pesan pasien berisi kata kunci darurat (nyeri dada, pingsan, sesak saat istirahat) ditandai MENDESAK.</p></div></div>', after: chatAfter };
     });
   });
 }
@@ -603,12 +906,12 @@ function jadwal() {
         (p.hasAccount ? '<button class="btn s" onclick="callRm(\'' + esc(x.rm) + '\',\'audio\')">📞 Telepon</button><button class="btn o s" onclick="callRm(\'' + esc(x.rm) + '\',\'video\')">📹 Video</button>' : '<small>(belum punya akun aplikasi)</small>') +
         '<button class="btn o s" onclick="cp=\'' + esc(x.rm) + '\';tab.kom=K_QNA;go(\'kom\')">💬 Pesan</button></div></div>';
     }).join('') || '<small>Tidak ada pasien yang perlu dihubungi saat ini.</small>';
-    var steps = [['Sebelum pulang', 'Edukasi teach-back, resume dikirim ke puskesmas'], ['Hari ke-2', 'Telepon perawat penghubung'], ['Hari ke-7 (Kunjungan 1)', 'Kunjungan tatap muka di puskesmas, pasien menerima akses TEMU'],
+    var steps = [['Sebelum pulang', 'Edukasi teach-back, resume dikirim'], ['Kunjungan 1', 'Kunjungan pertama secara tatap muka; pasien menerima akses TEMU'],
       ['Kunjungan 2 dan 3', 'Konsultasi daring (video, telepon, atau chat)'], ['Hari ke-14', 'Kontrol poli jantung, rujuk balik bila stabil'], ['Setiap hari', 'Catatan gejala: hijau lanjut, kuning hubungi perawat, merah ke IGD']];
     return '<h2>Jadwal dan Follow-up (Heart Failure Transitional Care Pathway)</h2>' +
       '<div class="card"><h3>Daftar pasien yang perlu dihubungi</h3>' + todo + '</div>' +
       '<div class="card"><h3>Alur tindak lanjut</h3>' + steps.map(function (s) { return '<div class="tl"><b>' + s[0] + '</b> — ' + s[1] + '</div>'; }).join('') +
-      '<small style="color:var(--mu)">Penjadwalan kunjungan K2/K3 belum disimpan di server (backend belum memiliki modul jadwal).</small></div>' +
+      '</div>' +
       (cp ? pbar() + '<div class="card tbl"><h3>Riwayat panggilan pasien terpilih</h3><table><tr><th>Jenis</th><th>Dimulai oleh</th><th>Waktu</th><th>Durasi</th><th>Status</th></tr>' +
         (cl.map(function (c) { var s = CALLST[c.status] || ['', c.status]; return '<tr><td>' + (c.type === 'video' ? 'Video' : 'Telepon') + '</td><td>' + esc(c.initiatorName) + '</td><td>' + HQ.fmtDT(c.createdAt) + '</td><td>' + (c.durationSec != null ? Math.floor(c.durationSec / 60) + ':' + ('0' + c.durationSec % 60).slice(-2) : '—') + '</td><td><span class="bd ' + s[0] + '">' + s[1] + '</span></td></tr>'; }).join('') || '<tr><td colspan="5">Belum ada panggilan.</td></tr>') + '</table></div>' : '');
   });
@@ -626,17 +929,20 @@ function tim() {
   });
 }
 
-/* ================= 11. Integrasi data ================= */
+/* ================= 11. Aktivitas terbaru ================= */
 function integ() {
-  return fetch(HQ.BASE + '/health').then(function (r) { return r.json(); }).catch(function () { return null; }).then(function (h) {
-    var chip = function (ok, t) { return '<span class="live ' + (ok ? '' : 'off') + '">' + t + '</span> '; };
-    var map = [['Catatan Gejala Harian (pasien)', 'POST /api/monitoring/:rm/logs', 'Monitoring, zona, notifikasi (monitoring:new / alert)'], ['TEMU B (pasien)', 'REST /api/qna + socket qna:*', 'Pesan Pasien (TEMU B)'],
-      ['Video call / telepon', 'POST /api/calls + LiveKit', 'Panggilan masuk/keluar di semua halaman'], ['Chat, grup, konsultasi, handover', 'REST /api/team + socket team:*', 'Komunikasi Tim'],
-      ['CPPT, obat, lab', 'REST /api/patients/:rm/…', 'Halaman CPPT, Resep, Lab'], ['Resume medis', 'REST /api/summaries', 'Resume dan Rujukan; pasien melihat yang final']];
-    return '<h2>Integrasi Data Pasien</h2><div class="card"><p>' + chip(h && h.ok, 'API ' + (h && h.ok ? 'aktif' : 'tidak terjangkau')) + chip(sock && sock.connected, 'Realtime ' + (sock && sock.connected ? 'terhubung' : 'terputus')) +
-      chip(h && h.livekit, 'LiveKit ' + (h && h.livekit ? 'dikonfigurasi' : 'belum dikonfigurasi')) + '</p><p>Masuk sebagai <b>' + esc(me.name) + '</b> (' + esc(me.email || '') + ', ' + esc(prof()) + ').</p>' +
-      '<p>Alur data: <b>Catatan Gejala Harian</b> dan <b>TEMU B</b> (pasien) → <b>Monitoring</b>, notifikasi, dan <b>Pesan Pasien</b> (nakes). Balasan nakes langsung tampil di TEMU B pasien.</p></div>' +
-      '<div class="two"><div class="card"><h3>Peta integrasi</h3><div class="tbl"><table><tr><th>Fitur</th><th>Kontrak</th></tr>' + map.map(function (m) { return '<tr><td>' + m[0] + '<br><small>' + m[2] + '</small></td><td><code>' + m[1] + '</code></td></tr>'; }).join('') + '</table></div></div>' +
-      '<div class="card"><h3>Log data masuk (realtime)</h3>' + (LOG.map(function (l) { return '<div style="padding:.3rem 0;border-bottom:1px solid var(--bd)"><b>' + esc(l[0]) + '</b> · ' + esc(l[1]) + '<br><small style="color:var(--mu)">' + l[2] + '</small></div>'; }).join('') || 'Belum ada data masuk. Isi catatan gejala atau kirim pesan dari akun pasien.') + '</div></div>';
-  });
+  var on = !!(sock && sock.connected);
+  var map = [
+    ['Catatan Gejala Harian (pasien)', 'Monitoring, zona risiko, dan notifikasi'],
+    ['Pesan dari pasien (TEMU B)', 'Komunikasi → Pesan Pasien'],
+    ['Video call / telepon', 'Panggilan masuk muncul di semua halaman; nakes lain bisa menekan Gabung'],
+    ['Chat tim, konsultasi, handover', 'Komunikasi → Tim'],
+    ['CPPT, obat, lab', 'Menu CPPT, Resep, dan Lab'],
+    ['Resume medis', 'Resume dan Rujukan; pasien hanya melihat yang sudah final']];
+  return '<h2>Aktivitas Terbaru</h2><div class="card"><p><span class="live ' + (on ? '' : 'off') + '">' + (on ? 'Terhubung' : 'Terputus') + '</span></p>' +
+    '<p>Masuk sebagai <b>' + esc(me.name) + '</b> (' + esc(me.email || '') + ', ' + esc(prof()) + ').</p>' +
+    '<p>Catatan Gejala Harian dan pesan dari pasien akan muncul di <b>Monitoring</b>, notifikasi, dan <b>Pesan Pasien</b>. Balasan Anda langsung tampil di aplikasi pasien.</p></div>' +
+    '<div class="two"><div class="card"><h3>Data pasien masuk ke mana</h3><div class="tbl"><table><tr><th>Dari</th><th>Tampil di</th></tr>' +
+    map.map(function (m) { return '<tr><td>' + m[0] + '</td><td>' + m[1] + '</td></tr>'; }).join('') + '</table></div></div>' +
+    '<div class="card"><h3>Aktivitas langsung</h3>' + (LOG.map(function (l) { return '<div style="padding:.3rem 0;border-bottom:1px solid var(--bd)"><b>' + esc(l[0]) + '</b> · ' + esc(l[1]) + '<br><small style="color:var(--mu)">' + l[2] + '</small></div>'; }).join('') || 'Belum ada aktivitas. Isi catatan gejala atau kirim pesan dari akun pasien.') + '</div></div>';
 }
